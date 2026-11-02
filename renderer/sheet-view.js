@@ -155,6 +155,16 @@ const SheetView = (() => {
 
     get sheet() { return this.wb.sheets[this.sheetIndex]; }
 
+    // View mode: the same grid, read-only. Selecting, scrolling, switching sheets, copying and finding still work;
+    // nothing can change the workbook.
+    setReadOnly(on) {
+      this.readOnly = !!on;
+      if (this.readOnly && this.editing) this.endEdit(false);
+      this.fInput.readOnly = this.readOnly;
+      this.root.classList.toggle('sheet-readonly', this.readOnly);
+      this.paintTabs();
+    }
+
     // ---------- DOM
 
     buildDom() {
@@ -195,12 +205,12 @@ const SheetView = (() => {
       const mine = () => this.root.isConnected && document.activeElement === this.grid;
       this.clipHandlers = {
         copy: (e) => { if (mine()) this.onCopy(e); },
-        cut: (e) => { if (mine()) { this.onCopy(e); if (this.clip) this.clip.cut = true; } },
-        paste: (e) => { if (mine()) this.onPaste(e); },
+        cut: (e) => { if (mine()) { this.onCopy(e); if (this.clip && !this.readOnly) this.clip.cut = true; } },
+        paste: (e) => { if (mine() && !this.readOnly) this.onPaste(e); },
       };
       for (const [ev, fn] of Object.entries(this.clipHandlers)) document.addEventListener(ev, fn);
       this.grid.addEventListener('mousemove', (e) => this.onHover(e));
-      this.grid.addEventListener('contextmenu', (e) => { e.preventDefault(); if (this.onContextMenu) this.onContextMenu(e); });
+      this.grid.addEventListener('contextmenu', (e) => { e.preventDefault(); if (this.onContextMenu && !this.readOnly) this.onContextMenu(e); });
       this.editor.addEventListener('keydown', (e) => this.onEditorKey(e));
       this.editor.addEventListener('input', () => { this.fInput.value = this.editor.value; this.pendingRef = null; this.autoSizeEditor(); });
       this.fInput.addEventListener('focus', () => { if (!this.editing) this.beginEdit(null, 'bar'); });
@@ -471,6 +481,10 @@ const SheetView = (() => {
         [this.cornerLayer, 0, 0, 1, this.F.rows, 1, this.F.cols],
       ];
       const lastR = Math.min(g.r2, this.nRows), lastC = Math.min(g.c2, this.nCols);
+      // Right after a copy the selection boxes step aside so the moving border shows; they come back once the selection moves.
+      const c = this.clip;
+      if (c && c.hideSel && !(c.sheet === this.sheet && this.sel.r1 === c.sel.r1 && this.sel.c1 === c.sel.c1 && this.sel.r2 === c.sel.r2 && this.sel.c2 === c.sel.c2)) c.hideSel = false;
+      const showSel = !(c && c.hideSel);
       for (const [layer, ox, oy, pr1, pr2, pc1, pc2] of panes) {
         if (pr2 < pr1 || pc2 < pc1) continue;
         const add = (rg, cls) => {
@@ -482,8 +496,10 @@ const SheetView = (() => {
           layer.append(d);
           this.selBoxes.push(d);
         };
-        if (g.r1 !== g.r2 || g.c1 !== g.c2) add({ r1: g.r1, r2: lastR, c1: g.c1, c2: lastC }, 'sg-sel');
-        add(a, 'sg-active');
+        if (showSel && (g.r1 !== g.r2 || g.c1 !== g.c2)) add({ r1: g.r1, r2: lastR, c1: g.c1, c2: lastC }, 'sg-sel');
+        if (showSel) add(a, 'sg-active');
+        // What was copied or cut: a moving dashed border, as in Excel and Google Sheets (until Esc, typing or pasting a cut).
+        if (this.clip && this.clip.sheet === this.sheet) add(this.clip.g, 'sg-clip');
       }
       // Header highlight
       for (const d of this.colHdrInner.children) d.classList.toggle('on', +d.dataset.col >= g.c1 && +d.dataset.col <= g.c2);
@@ -536,9 +552,10 @@ const SheetView = (() => {
         b.textContent = s.name;
         b.title = 'Double-click to rename';
         b.addEventListener('click', () => { if (i !== this.sheetIndex) this.showSheet(i); });
-        b.addEventListener('dblclick', () => this.renameSheet(i));
+        b.addEventListener('dblclick', () => { if (!this.readOnly) this.renameSheet(i); });
         bar.append(b);
       });
+      if (this.readOnly) return;
       const add = document.createElement('button');
       add.className = 'sg-tab sg-add';
       add.textContent = '+';
@@ -712,11 +729,11 @@ const SheetView = (() => {
       e.preventDefault();
       this.grid.focus({ preventScroll: true });
       const fbtn = e.target.closest && e.target.closest('.sg-filter-btn');
-      if (fbtn && this.openFilterMenu) { this.openFilterMenu(+fbtn.dataset.r, +fbtn.dataset.c, fbtn); return; }
+      if (fbtn && this.openFilterMenu && !this.readOnly) { this.openFilterMenu(+fbtn.dataset.r, +fbtn.dataset.c, fbtn); return; }
       if (h.inColHdr && h.inRowHdr) { this.anchor = { r: 1, c: 1 }; this.active = { r: 1, c: 1 }; this.sel = { r1: 1, c1: 1, r2: SheetModel.MAX_ROW, c2: SheetModel.MAX_COL }; this.updateBars(); this.paintSelection(); this.opts.onSelection && this.opts.onSelection(); return; }
       if (h.inColHdr) {
         const edge = this.colEdgeNear(h.sx);
-        if (edge) { this.startColResize(edge, e.clientX); return; }
+        if (edge && !this.readOnly) { this.startColResize(edge, e.clientX); return; }
         this.selectCols(e.shiftKey ? this.anchor.c : h.c, h.c, e.shiftKey);
         const move = (ev) => { const k = this.hit(ev); this.selectCols(this.anchor.c, k.c, true); };
         const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
@@ -725,7 +742,7 @@ const SheetView = (() => {
       }
       if (h.inRowHdr && this.rowEdgeNear) {
         const edge = this.rowEdgeNear(h.sy);
-        if (edge) { this.startRowResize(edge, e.clientY); return; }
+        if (edge && !this.readOnly) { this.startRowResize(edge, e.clientY); return; }
       }
       if (h.inRowHdr) {
         this.selectRows(e.shiftKey ? this.anchor.r : h.r, h.r, e.shiftKey);
@@ -790,6 +807,7 @@ const SheetView = (() => {
     }
 
     onDblClick(e) {
+      if (this.readOnly) return;
       const h = this.hit(e);
       if (h.inColHdr && !h.inRowHdr) {
         const edge = this.colEdgeNear(h.sx);
@@ -847,6 +865,12 @@ const SheetView = (() => {
       if (k === 'End' && ctrl) { e.preventDefault(); return this.select(Math.max(1, this.sheet.maxRow), Math.max(1, this.sheet.maxCol), e.shiftKey); }
       if (k === 'Tab') { e.preventDefault(); return this.moveAfterCommit(0, e.shiftKey ? -1 : 1); }
       if (k === 'Enter') { e.preventDefault(); return this.moveAfterCommit(e.shiftKey ? -1 : 1, 0); }
+      if (this.readOnly) {
+        // View mode: only moving, selecting and copying.
+        if (ctrl && k.toLowerCase() === 'a') { e.preventDefault(); this.anchor = { r: 1, c: 1 }; this.sel = { r1: 1, c1: 1, r2: SheetModel.MAX_ROW, c2: SheetModel.MAX_COL }; this.updateBars(); this.paintSelection(); }
+        if (k === 'Escape' && this.clip) { this.clip = null; this.paintSelection(); }
+        return;
+      }
       if (k === 'F2') { e.preventDefault(); return this.beginEdit(null, 'cell'); }
       if (k === 'F9') { e.preventDefault(); return this.recalcAll(); }
       if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); if (k === 'Backspace') return this.beginEdit('', 'cell'); return this.clearSelection(); }
@@ -905,6 +929,8 @@ const SheetView = (() => {
     // ---------- editing
 
     beginEdit(initial, where, typed) {
+      if (this.readOnly) return;
+      if (this.clip) { this.clip = null; this.paintSelection(); }
       const { r, c } = this.active;
       const cell = this.sheet.get(r, c);
       if (cell && cell.arrayMaster && !cell.formula) { this.opts.error && this.opts.error("You can't change part of an array formula."); return; }
@@ -1057,6 +1083,7 @@ const SheetView = (() => {
 
     // Apply a batch of cell changes as one undo step. Each item: { r, c, patch: { value?, formula?, numFmt?, s? } }
     apply(items, sheet) {
+      if (this.readOnly) return [];
       sheet = sheet || this.sheet;
       const undo = [];
       const touched = [];
@@ -1118,8 +1145,8 @@ const SheetView = (() => {
       this.updateBars();
       this.changed();
     }
-    undo() { const e = this.undoStack.pop(); if (!e) return; this.restore(e, 'before'); this.redoStack.push(e); }
-    redo() { const e = this.redoStack.pop(); if (!e) return; this.restore(e, 'after'); this.undoStack.push(e); }
+    undo() { if (this.readOnly) return; const e = this.undoStack.pop(); if (!e) return; this.restore(e, 'before'); this.redoStack.push(e); }
+    redo() { if (this.readOnly) return; const e = this.redoStack.pop(); if (!e) return; this.restore(e, 'after'); this.undoStack.push(e); }
 
     recalcAll() {
       const n = this.calc.recalc([], { all: true }).length;
@@ -1195,7 +1222,8 @@ const SheetView = (() => {
       }
       const text = lines.join('\r\n');
       e.clipboardData.setData('text/plain', text);
-      this.clip = { text, cells, sheet: s, g: { r1: g.r1, c1: g.c1, r2, c2 }, cut: false };
+      this.clip = { text, cells, sheet: s, g: { r1: g.r1, c1: g.c1, r2, c2 }, cut: false, hideSel: true, sel: { ...this.sel } };
+      this.paintSelection();
       this.opts.onStatus && this.opts.onStatus('Copied - select a cell and paste');
     }
 

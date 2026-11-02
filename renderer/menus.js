@@ -151,6 +151,7 @@ const Menus = (() => {
       item('Supported file types', () => showHelp()),
       SEP,
       item('About Doc Studio', () => command('about')),
+      item('Support This App', () => desk.openSupport()),
     ] });
 
     // Drop empty menus and tidy separators.

@@ -16,7 +16,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const VERSION = '1.0.1';
+const VERSION = '1.1.0';
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const SESSION = crypto.randomBytes(8).toString('hex');
 const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');

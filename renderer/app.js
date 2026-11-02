@@ -10,7 +10,7 @@ let active = null;
 let tabSeq = 0;
 let untitledSeq = 0;
 
-const MODE_LABELS = { view: 'View', edit: 'Edit', split: 'Split', preview: 'Preview', table: 'Table' };
+const MODE_LABELS = { view: 'View', edit: 'Edit', split: 'Split', preview: 'Preview', table: 'Table', text: 'Text' };
 
 // ======================================================================
 // Opening files
@@ -97,7 +97,7 @@ async function setupTab(tab) {
     case 'docx': return setupDocx(tab);
     case 'md': return setupTextual(tab, ['edit', 'split', 'preview'], tab.isNew ? 'edit' : 'preview');
     case 'html': return setupTextual(tab, ['preview', 'edit'], tab.isNew ? 'edit' : 'preview');
-    case 'csv': return setupTextual(tab, ['table', 'edit'], tab.isNew ? 'edit' : 'table');
+    case 'csv': return setupCsv(tab);
     case 'sheet': return setupSheet(tab);
     case 'pdf': return setupPdf(tab);
     case 'pptx': return setupPptx(tab);
@@ -147,6 +147,7 @@ async function setupDocx(tab) {
     tab.viewBox.hidden = mode !== 'view';
     tab.editBox.hidden = mode !== 'edit';
     if (mode === 'edit' && !tab.editor) await buildDocxEditor(tab);
+    else if (mode === 'edit') tab.editor.drawPageMarkers();
     if (mode === 'view' && (!tab.viewRendered || tab.editedSinceView)) await renderDocxView(tab);
     if (mode === 'edit') { const a = tab.editHost.querySelector('article'); if (a && !tab.editHost.contains(document.activeElement)) a.focus(); }
     tab.tools = mode === 'edit' ? tab.editTools : [];
@@ -169,7 +170,7 @@ async function renderDocxView(tab) {
   const wasHidden = tab.viewBox.hidden;
   tab.viewBox.hidden = false;
   const view = tab.viewBox.querySelector('.docx-view');
-  if (view) { Viewers.paginate(view); tab.viewInfo = `${view.querySelectorAll('section.docx').length} page(s)`; }
+  if (view) { if (typeof DocxEditor !== 'undefined') DocxEditor.inheritRunStyles(view); Viewers.paginate(view); tab.viewInfo = `${view.querySelectorAll('section.docx').length} page(s)`; }
   tab.viewBox.hidden = wasHidden;
   tab.viewBox.scrollTop = scroll;
   if (!tab.viewInfo || !view) tab.viewInfo = pages;
@@ -908,13 +909,106 @@ async function setupSheet(tab) {
   });
   tab.workbook = wb;
   tab.sheetView = view;
-  tab.modes = [];
-  tab.menuExtras = () => SheetView.sheetMenus(tab, view);
-  tab.tools = sheetToolbar(tab, view);
+  // View = this grid read-only; Edit = the same grid, editable (as Excel and Google Sheets).
+  tab.modes = ['view', 'edit'];
+  const editTools = sheetToolbar(tab, view);
+  tab.menuExtras = () => (tab.mode === 'edit' ? SheetView.sheetMenus(tab, view) : {});
   tab.printable = () => view.printable();
   tab.onActivate = () => setTimeout(() => { view.render(true); view.grid.focus({ preventScroll: true }); }, 0);
+  tab.onMode = (mode) => {
+    view.setReadOnly(mode !== 'edit');
+    tab.tools = mode === 'edit' ? editTools : [];
+    if (tab === active) tab.onActivate();
+  };
   updateSheetInfo(tab);
-  if (tab === active) tab.onActivate();
+  await setMode(tab, tab.startMode || (tab.isNew ? 'edit' : 'view'));
+}
+
+// ======================================================================
+// CSV and TSV tables: View and Edit are the spreadsheet grid (read-only / editable); Text is the raw lines.
+// The text stays what is saved: every change in the grid rewrites it, and the grid is reloaded from it after Text.
+// ======================================================================
+
+// A CSV/TSV table as workbook bytes for the grid. Cells stay text unless they read back exactly as a number, so
+// leading zeros (ZIP codes, IDs) and trailing zeros survive a save.
+function csvToXlsx(text, tsv) {
+  const wb = XLSX.read(text, { type: 'string', raw: true, FS: tsv ? '\t' : undefined });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  for (const [ref, cell] of Object.entries(ws)) {
+    if (ref[0] === '!' || cell.t !== 's') continue;
+    const s = cell.v;
+    if (/^-?\d+(\.\d+)?$/.test(s) && String(Number(s)) === s) { cell.t = 'n'; cell.v = Number(s); delete cell.w; }
+  }
+  return XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+}
+
+// The grid's first sheet as CSV/TSV text (values as shown, like Excel's Save as CSV).
+async function xlsxToCsv(bytes, tsv) {
+  const wb = XLSX.read(bytes, { type: 'array' });
+  return XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]], { FS: tsv ? '\t' : ',', RS: '\n' });
+}
+
+async function setupCsv(tab) {
+  const tsv = tab.ext === 'tsv';
+  await setupTextual(tab, ['edit'], 'edit');
+  const ta = tab.textarea;
+  const host = h('div', { class: 'sheet-host csv-grid' });
+  tab.body.append(host);
+  const wb = await new SheetModel.Workbook().load(csvToXlsx(ta.value, tsv));
+  let syncTimer = null;
+  let pending = null;
+  // Grid -> text (debounced while typing; Save and the recovery copy wait for it).
+  const sync = () => {
+    clearTimeout(syncTimer);
+    pending = (async () => {
+      const text = await xlsxToCsv(await tab.workbook.save(), tsv);
+      ta.value = text + (/\n$/.test(tab.lastCsvText || '') && text ? '\n' : '');
+      tab.lastCsvText = ta.value;
+      updateTextInfo(tab);
+    })().catch((err) => logError(err)).finally(() => { pending = null; });
+    return pending;
+  };
+  tab.csvSync = async () => { if (syncTimer) await sync(); else if (pending) await pending; };
+  const view = new SheetView.View(host, wb, {
+    onChange: () => { markDirty(tab); clearTimeout(syncTimer); syncTimer = setTimeout(sync, 300); },
+    onSelection: () => { updateSheetInfo(tab); if (tab.refreshSheetTools) tab.refreshSheetTools(); },
+    onStatus: (msg) => flash(msg),
+    ask: (title, fields) => ask(title, fields),
+    error: (msg, detail) => desk.error(msg, detail),
+    readClipboard: () => desk.readClipboard(),
+    onWorkbook: (w) => { tab.workbook = w; updateSheetInfo(tab); },
+  });
+  tab.workbook = wb;
+  tab.sheetView = view;
+  tab.lastCsvText = ta.value;
+  const editTools = sheetToolbar(tab, view);
+  const textModeTools = tab.onMode;
+  tab.modes = ['view', 'edit', 'text'];
+  tab.menuExtras = () => (tab.mode === 'edit' ? SheetView.sheetMenus(tab, view) : tab.mode === 'text' ? (typeof DocTools !== 'undefined' ? DocTools.docMenus(tab) : {}) : {});
+  tab.searchRoot = () => (tab.mode === 'text' ? ta : host);
+  tab.printable = () => (tab.mode === 'text' ? ta : view.printable());
+  tab.onActivate = () => { if (tab.mode !== 'text') setTimeout(() => { view.render(true); view.grid.focus({ preventScroll: true }); }, 0); };
+  tab.onMode = async (mode) => {
+    const grid = mode !== 'text';
+    // Back from Text: the grid is rebuilt from the (possibly edited) lines.
+    if (grid && tab.splitEl.hidden === false && ta.value !== tab.lastCsvText) {
+      await view.reloadFrom(csvToXlsx(ta.value, tsv), 0);
+      tab.lastCsvText = ta.value;
+    }
+    if (!grid) await tab.csvSync();
+    tab.splitEl.hidden = grid;
+    host.hidden = !grid;
+    if (grid) {
+      view.setReadOnly(mode !== 'edit');
+      tab.tools = mode === 'edit' ? editTools : [];
+      updateSheetInfo(tab);
+      if (tab === active) tab.onActivate();
+    } else {
+      await textModeTools('edit');
+      updateTextInfo(tab);
+    }
+  };
+  await setMode(tab, tab.startMode || (tab.isNew ? 'edit' : 'view'));
 }
 
 function updateSheetInfo(tab) {
@@ -1558,6 +1652,7 @@ async function nativeBytes(tab, commit) {
   if (tab.kind === 'rtf') return tab.rtfEditor.save();
   if (tab.kind === 'image') return tab.imageEditor.export(nativeExt(tab));
   if (tab.kind === 'pdf') { if (commit && document.activeElement && document.activeElement.isContentEditable) document.activeElement.blur(); return tab.pdfEditor.build(); }
+  if (tab.csvSync) await tab.csvSync();
   return TextCodec.encode(tab.textarea.value, tab.codec);
 }
 
@@ -1688,7 +1783,7 @@ function runFind(keepIndex) {
   CSS.highlights.clear();
   const re = findPattern();
   $('#find-input').classList.toggle('bad', !!$('#find-input').value && !re);
-  if (active && active.sheetView) {
+  if (active && active.sheetView && active.mode !== 'text') {
     find.hits = re ? active.sheetView.findAll($('#find-input').value, re).map((x) => ({ cell: x })) : [];
     if (!keepIndex) find.index = find.hits.length ? 0 : -1;
     find.index = Math.min(find.index, find.hits.length - 1);

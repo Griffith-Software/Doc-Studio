@@ -44,7 +44,7 @@ app.whenReady().then(async () => {
 
     // .doc: shown through Word (full layout), edited, saved as .doc again.
     let work = await open('rich.doc');
-    check('.doc opens as a Word layout', await run(`active.kind === 'docx' && active.original && active.original.ext === 'doc' && !!document.querySelector('.pane.active .docx-view section.docx')`));
+    check('.doc opens as a Word layout', await until(`active.kind === 'docx' && active.original && active.original.ext === 'doc' && !!document.querySelector('.pane.active .docx-view section.docx')`, 60000));
     await shot('doc-view.png');
     await run(`setMode(active, 'edit')`);
     await until(`!!active.editor`);
@@ -82,7 +82,7 @@ app.whenReady().then(async () => {
 
     // .ppt: converted for viewing (own renderer), edited, saved as .ppt.
     work = await open('deck.ppt');
-    check('.ppt shows its slides', await run(`active.kind === 'pptx' && document.querySelectorAll('.pane.active .pp-view .pp-slide').length === 4`));
+    check('.ppt shows its slides', await until(`active.kind === 'pptx' && document.querySelectorAll('.pane.active .pp-view .pp-slide').length === 4`, 60000));
     await run(`setMode(active, 'edit')`);
     await until(`!!active.pptEditor`);
     await run(`(async () => { const ed = active.pptEditor; const shape = ed.slideEl.querySelector('.pp-own[data-idx="0"]'); ed.editText(shape); shape.querySelector('.pp-r').firstChild.data = 'PPT EDIT'; ed.commitText(); return true; })()`);

@@ -135,7 +135,9 @@ All tests run the real app (Electron) on real files; paths go in the environment
 | `DOCSTUDIO_SRC=<rich.docx> … tests/docs-extra-test.js` | 19: suggesting and review, equations, lists, borders, ruler, section breaks, pictures, dropdowns, styles, charts |
 | `DOCSTUDIO_SRC=<budget.xlsx> … tests/sheets-extra-test.js` | 19: paste special, insert/delete cells, groups, filter views, slicers, protected ranges, theme, drawing, copy sheet |
 | `DOCSTUDIO_SRC=<deck.pptx> DOCSTUDIO_VIDEO=<clip.mp4> … tests/slides-extra-test.js` | 18: image options, video, audio, charts, diagrams, comments, theme builder |
-| `npm test` | the syntax check, then image-test, toolbar-test and xlsx-ui-test (no sample files needed) |
+| `npm test` | the syntax check, then support-test, viewedit-test, image-test, toolbar-test and xlsx-ui-test (no sample files needed) |
+| `DOCSTUDIO_OUT=<dir> electron tests/viewedit-test.js` | 28: spreadsheets and CSV open read-only in View and editable in Edit (same grid, row/column headers select), CSV saves keep zeros and CRLF, CSV Text mode; Word documents have the same pages in Edit as in View and text moves on to the next page while typing |
+| `DOCSTUDIO_OUT=<dir> electron tests/support-test.js` | 15: Support This App from Home, About, Settings and both Help menus opens exactly the support address in the browser |
 | `electron tests/smoke.js <samplesDir> <outDir>` | smoke test over a folder of samples |
 | `tests/office-validate.ps1 <files…>` | opens outputs in real Word/Excel/PowerPoint and reports what they see |
 
@@ -147,6 +149,10 @@ All tests run the real app (Electron) on real files; paths go in the environment
 - `node tests/check-package.js`: after a build, confirms every renderer script, the converter and the templates are inside app.asar and that build-only packages are not
 
 ## Notes
+
+- View and Edit look the same. Spreadsheets and CSV/TSV: one grid (`SheetView.View`), `setReadOnly(true)` in View blocks every change (typing, paste/cut, resizing, sheet rename/add, filters, the context menu, `apply()`, undo). CSV/TSV keep their text as what is saved (`setupCsv`: grid changes rewrite it, Text mode edits it, the grid reloads from it). Word documents: View is docx-preview + `Viewers.paginate`; Edit is `DocxEditor` with `layoutPages()`, which draws page sheets behind the text and moves a block that doesn't fit to the next page with a style rule (`margin-top` by position), never by changing the document. Both read the page height in px (the inline value is in points) and use `DocxEditor.inheritRunStyles`, so lines and breaks match.
+
+- Support This App: one address, `SUPPORT_URL` in main.js (`https://griffith.software/support?app=doc-studio`), opened by `ui:support` with `shell.openExternal`. griffith.software forwards it to Buy Me a Coffee; change the redirect there, never the program. No payment page, widget or SDK is linked directly. The megaphone is `renderer/assets/megaphone.png` (from the Support Kit).
 
 - The renderer is sandboxed (contextIsolation, no Node, CSP without eval). Node-only work (blank `.docx`, `.doc` text, backups, Windows fonts for PDFs, conversions) runs in the main process over IPC.
 - Links in documents open in the default browser. HTML previews and EPUB chapters run without scripts.

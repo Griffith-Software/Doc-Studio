@@ -37,6 +37,7 @@ app.whenReady().then(async () => {
     fs.copyFileSync(src, work);
     win.webContents.send('app:open-path', work);
     await until(`!!(active && active.sheetView)`);
+    await run(`setMode(active, 'edit')`); // spreadsheets open in View; this suite edits
     await wait(500);
     const menus = await run(`Menus.build().then(ms => Object.fromEntries(ms.map(m => [m.name, m.items.filter(i => !i.sep).map(i => i.label)])))`);
     check('Data menu', ['Sort range…', 'Data cleanup', 'Split text to columns…', 'Randomize range', 'Column stats', 'Named ranges…', 'Protect sheet', 'Data validation'].every((x) => menus.Data.includes(x)), menus.Data);

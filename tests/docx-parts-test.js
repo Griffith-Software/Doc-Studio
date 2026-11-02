@@ -51,7 +51,7 @@ app.whenReady().then(async () => {
   await wait(2500);
   await run(`window.__caretIn = (el, atEnd) => { const r = document.createRange(); r.selectNodeContents(el); r.collapse(!atEnd); el.closest('[contenteditable="true"]').focus(); getSelection().removeAllRanges(); getSelection().addRange(r); }; true`);
   check('headers/footers are editable', await run(`[...active.editor.stage.querySelectorAll('section.docx > header')].some(h => h.isContentEditable && h.querySelector('p[data-dd-p]'))`));
-  check('page markers drawn in edit view', await run(`active.editor.stage.querySelectorAll('.dd-page-marker').length >= 1`));
+  check('pages drawn in edit view', await run(`active.editor.stage.querySelectorAll('.dd-page-sheet').length >= 1`));
 
   // No edits: every part identical.
   const b0 = await run(`active.editor.build().then(b => Array.from(new Uint8Array(b.bytes)))`);

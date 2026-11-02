@@ -45,6 +45,8 @@ app.whenReady().then(async () => {
   fs.copyFileSync(src, work);
   win.webContents.send('app:open-path', work);
   await wait(3500);
+  // Spreadsheets open in View (read-only); this suite edits, so it switches to Edit as the user would.
+  await run(`setMode(active, 'edit')`);
   await shot('1-open.png');
   check('opened', await run(`active.kind === 'sheet'`));
   check('chart drawn', await run(`!!document.querySelector('.pane.active .sg-chart canvas')`));

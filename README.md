@@ -52,6 +52,10 @@ A silent uninstall keeps your Doc Studio data. Add `--delete-app-data` to delete
 - **Opens and edits** .docx, .doc, .rtf and .odt documents; .xlsx, .xls, .xlsb, .ods and .csv spreadsheets (with
   formulas and charts); .pptx, .ppt and .odp presentations; PDFs (annotate, fill forms, sign, rearrange pages);
   Markdown (edit, split view and preview); text, web pages, EPUB books, JSON, XML and pictures.
+- **View and Edit look the same:** documents and spreadsheets open in View, read-only. Edit shows exactly the same
+  pages or grid and lets you change them, so what you type is laid out as it will print. Spreadsheets and CSV files
+  work like a spreadsheet program (select rows and columns, type, formulas); CSV files also have a Text mode for the
+  raw lines.
 - **Creates** new Markdown, documents, spreadsheets, presentations, PDFs and more, from Home or the + tab.
 - **Tools:** Convert, OCR (scan to text, using the text recognition built into Windows), Compare, Merge into one PDF,
   Split a PDF, Compress, Scan (from a scanner connected to your PC), and Phone (send photos and files between your
@@ -80,14 +84,19 @@ the internet when you ask it to:
   have the code from the QR code, while the Phone window is open.
 - **AI assistants**, when you switch them on, work through a connection on your PC only. What an assistant reads is
   then handled by that assistant's own service.
+- **Support** (Support This App, on Home, in About, in Settings and in the Help menu) opens Griffith Software's
+  support address on griffith.software in your web browser, which forwards to Griffith Software's page on Buy Me a
+  Coffee, only if you choose it. Doc Studio itself sends nothing. Buy Me a Coffee handles support payments, under its
+  own privacy policy, only if you choose to support. Doc Studio stores nothing about who supported it.
 
 Your settings, version history, backups and unsaved-work copies stay in `%APPDATA%\Doc Studio`. The full privacy
 policy is on the [Doc Studio page](https://griffith.software/DocStudio.html).
 
 ## Support
 
-Doc Studio is free and provided as is, with no promise of support, fixes or new features. Found a problem or want a
-feature? Use the [feedback page](https://griffith.software/feedback.html). See the
+Doc Studio is free and provided as is, with no promise of support, fixes or new features. If you'd like to help keep
+it going, **Support This App** (on Home, in About, in Settings or in the Help menu) lets you pay what you want, one
+time or monthly. Found a problem or want a feature? Use the [feedback page](https://griffith.software/feedback.html). See the
 [terms](https://griffith.software/terms.html).
 
 Doc Studio is an independent project. It is not made by, endorsed by, or affiliated with Microsoft, Google,

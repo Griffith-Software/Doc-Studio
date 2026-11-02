@@ -10,7 +10,7 @@ const path = require('path');
 
 const root = path.join(__dirname, '..');
 const electron = require('electron'); // the path to electron.exe when required from Node
-const suites = ['image-test', 'toolbar-test', 'xlsx-ui-test'];
+const suites = ['support-test', 'viewedit-test', 'image-test', 'toolbar-test', 'xlsx-ui-test'];
 let failed = 0;
 
 const syntax = spawnSync(process.execPath, [path.join(__dirname, 'check-syntax.js')], { cwd: root, stdio: 'inherit' });

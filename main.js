@@ -258,10 +258,8 @@ function buildMenu() {
       label: '&Help',
       submenu: [
         { label: 'Supported File Types', click: () => send('help') },
-        { label: `About Doc Studio ${app.getVersion()}`, click: () => dialog.showMessageBox(BrowserWindow.getFocusedWindow() || win, {
-          type: 'info', title: 'About Doc Studio', message: `Doc Studio ${app.getVersion()}`,
-          detail: 'View, edit, create and convert documents, spreadsheets, presentations and PDFs, keeping each file\'s own formatting.\n\nDoc Studio by Griffith Software',
-        }) },
+        { label: `About Doc Studio ${app.getVersion()}`, click: () => send('about') },
+        { label: 'Support This App', click: () => shell.openExternal(SUPPORT_URL) },
       ],
     },
   ];
@@ -381,6 +379,10 @@ ipcMain.handle('font:read', async (_e, file) => {
 // Windows' Default apps page for Doc Studio (the installer registers it there; only the owner can set the default).
 ipcMain.handle('ui:defaultApps', () => shell.openExternal('ms-settings:defaultapps?registeredAppUser=Doc%20Studio'));
 ipcMain.handle('ui:openExternal', (_e, url) => { if (/^https?:|^mailto:/i.test(url)) shell.openExternal(url); });
+// Support This App: Griffith Software's support address, opened in the default browser. griffith.software forwards it
+// to wherever support is taken, so it never changes here. Nothing is counted or stored.
+const SUPPORT_URL = 'https://griffith.software/support?app=doc-studio';
+ipcMain.handle('ui:support', () => shell.openExternal(SUPPORT_URL));
 
 ipcMain.handle('ui:find', (_e, text, opts) => {
   if (!text) { W(_e).webContents.stopFindInPage('clearSelection'); return; }

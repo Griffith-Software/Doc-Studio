@@ -3,6 +3,33 @@
 All notable changes to Doc Studio by Griffith Software. Versions before 1.0.1 were not released publicly (1.0.0 was
 withdrawn before anyone downloaded it; its notes are included below).
 
+## 1.1.0 - 2026-11-02
+
+### Added
+
+- Support This App: a support banner on Home (under the welcome), a Support This App button in About and in Settings, and
+  Help > Support This App. Each opens Griffith Software's support address
+  (`https://griffith.software/support?app=doc-studio`) in your web browser; nothing is counted or stored.
+
+### Changed
+
+- Spreadsheets open in View: the same grid, read-only (select cells, whole rows and columns, copy, find, switch
+  sheets). Edit unlocks it, with the editing toolbar and menus.
+- CSV and TSV files open in the spreadsheet grid too (View and Edit), with a Text mode for the raw lines. Saving
+  keeps values exactly as written (leading and trailing zeros, such as ZIP codes and 1.50) and the file's line
+  endings.
+- Word documents in Edit show real pages, the same as View: page-sized sheets with the document's margins, its header
+  and footer on every page, and text that moves on to the next page as you type. Word page breaks start a new page
+  in Edit as they do in View.
+- Copying or cutting spreadsheet cells marks them with a moving dashed border, as in Excel and Google Sheets, until
+  you press Esc, start typing in a cell or paste a cut.
+
+### Fixed
+
+- Word documents broke onto a new page too early in View (the page height was read in the wrong unit), leaving
+  empty space at the bottom of each page; pages now fill as they should.
+- Lines in View were slightly taller than in Edit, so pages could break in different places.
+
 ## 1.0.1 - 2026-10-26
 
 First public release. Licensed under Apache License 2.0 with the Commons Clause (source-available: free to use, modify

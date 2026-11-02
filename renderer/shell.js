@@ -10,7 +10,7 @@ function zoomTab(tab, dir, exact) {
   if (!canZoom(tab)) { flash('Zoom isn\'t available for this view yet.'); return; }
   const cur = tab.zoom || 1;
   let z = exact || (dir === 0 ? 1 : dir > 0 ? ZOOMS.find((x) => x > cur + 0.001) || cur : [...ZOOMS].reverse().find((x) => x < cur - 0.001) || cur);
-  if (tab.kind === 'sheet' && tab.sheetView) { z = Math.max(0.5, Math.min(2, z)); tab.zoom = z; tab.sheetView.setZoom(z); refreshChrome(); return; }
+  if ((tab.kind === 'sheet' || (tab.kind === 'csv' && tab.mode !== 'text')) && tab.sheetView) { z = Math.max(0.5, Math.min(2, z)); tab.zoom = z; tab.sheetView.setZoom(z); refreshChrome(); return; }
   if (tab.kind === 'pdf' && tab.pdfEditor) { tab.pdfEditor.setZoom(tab.pdfEditor.scale * z / cur); tab.zoom = z; refreshChrome(); return; }
   tab.zoom = z;
   applyZoom(tab);
@@ -86,6 +86,7 @@ async function tabBytes(tab) {
   if (tab.kind === 'odt') return tab.odtEditor.save();
   if (tab.kind === 'rtf') return tab.rtfEditor.save();
   if (tab.kind === 'pdf') return tab.pdfEditor ? tab.pdfEditor.build() : tab.data;
+  if (tab.csvSync) await tab.csvSync();
   if (tab.textarea) return TextCodec.encode(tab.textarea.value, tab.codec);
   return tab.data;
 }
@@ -233,5 +234,6 @@ function showShortcuts() {
 
 async function showAbout() {
   const v = await desk.appVersion();
-  desk.confirm({ type: 'info', buttons: ['OK'], message: `Doc Studio ${v}`, title: 'About Doc Studio', detail: 'View, edit, create and convert documents, spreadsheets, presentations and PDFs, keeping each file\'s own formatting.\n\nDoc Studio by Griffith Software' });
+  const r = await desk.confirm({ type: 'info', buttons: ['Support This App', 'Close'], defaultId: 0, cancelId: 1, message: `Doc Studio ${v}`, title: 'About Doc Studio', detail: 'View, edit, create and convert documents, spreadsheets, presentations and PDFs, keeping each file\'s own formatting.\n\nDoc Studio by Griffith Software' });
+  if (r === 0) desk.openSupport();
 }

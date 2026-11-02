@@ -91,6 +91,7 @@ contextBridge.exposeInMainWorld('desk', {
   // Phone link events: connected, incoming, progress, received, failed, downloaded, stopped. Returns a function that stops listening.
   onPhone: (fn) => { const names = ['connected', 'incoming', 'progress', 'received', 'failed', 'downloaded', 'stopped']; const subs = names.map((n) => { const f = (_e, d) => fn(n, d); ipcRenderer.on(`phone:${n}`, f); return [`phone:${n}`, f]; }); return () => subs.forEach(([n, f]) => ipcRenderer.removeListener(n, f)); },
   openExternal: (url) => ipcRenderer.invoke('ui:openExternal', url),
+  openSupport: () => ipcRenderer.invoke('ui:support'),
   defaultApps: () => ipcRenderer.invoke('ui:defaultApps'),
   defaultsStatus: () => ipcRenderer.invoke('defaults:status'),
   revealDefaultSample: (ext) => ipcRenderer.invoke('defaults:reveal', ext),

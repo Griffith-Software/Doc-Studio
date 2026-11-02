@@ -284,6 +284,30 @@ const DocxEditor = (() => {
 
   // ======================================================================
 
+  // docx-preview styles text through "<selector> span" rules, so text typed straight into a paragraph (an empty
+  // paragraph has no spans) would get no document formatting. Copy the font rules up to the paragraph/document
+  // level so such text inherits them; real spans still match their own, more specific rules. View uses this too, so
+  // lines are the same height in View and Edit (and pages break in the same places).
+  function inheritRunStyles(root) {
+    // Style rules can only be read once the page is on screen; done once per rendering.
+    if (!root.isConnected || root.dataset.ddInherited) return;
+    root.dataset.ddInherited = '1';
+    const props = ['font-family', 'font-size', 'color', 'font-weight', 'font-style', 'text-decoration', 'letter-spacing', 'text-transform'];
+    const extra = [];
+    for (const st of root.querySelectorAll('style')) {
+      let rules;
+      try { rules = st.sheet.cssRules; } catch { continue; }
+      for (const rule of rules) {
+        if (!rule.selectorText) continue;
+        const sels = rule.selectorText.split(',').map((x) => x.trim()).filter((x) => / span$/.test(x)).map((x) => x.replace(/ span$/, ''));
+        if (!sels.length) continue;
+        const decl = props.map((p) => (rule.style.getPropertyValue(p) ? `${p}: ${rule.style.getPropertyValue(p)};` : '')).join('');
+        if (decl) extra.push(`${sels.join(', ')} { ${decl} }`);
+      }
+    }
+    if (extra.length) root.append(h('style', { text: extra.join('\n') }));
+  }
+
   class Editor {
     constructor(host, opts) {
       this.host = host;          // element the editable document is rendered into
@@ -354,12 +378,29 @@ const DocxEditor = (() => {
         renderChanges: true, renderComments: true, useBase64URL: true, experimental: true,
       });
       this.stage = stage;
+      this.pageStyle = null;
       this.inheritRunStyles();
       this.tagRendering();
       stage.style.visibility = '';
       this.wire();
+      // Pictures that finish loading change heights, so the pages are laid out again.
+      // Only pictures: not the copies of the header and footer on each page, and not the layout's own <style> (setting
+      // its rules fires 'load' too), since the layout makes those and would run again and again.
+      stage.addEventListener('load', (e) => {
+        if (e.target.tagName !== 'IMG' || e.target.closest('.dd-hf-clone')) return;
+        clearTimeout(this.markerTimer); this.markerTimer = setTimeout(() => this.drawPageMarkers(), 120);
+      }, true);
       this.nativeDepth = 0;
       this.drawPageMarkers();
+      // Lay the pages out again when the text changes size after this (fonts and pictures finishing loading, the tab
+      // shown again), but not for the size change the layout itself makes.
+      if (this.sizeWatch) this.sizeWatch.disconnect();
+      this.sizeWatch = new ResizeObserver(() => {
+        if (!this.stage.offsetParent || `${this.stage.offsetWidth}x${this.stage.offsetHeight}` === this.laidOut) return;
+        clearTimeout(this.markerTimer);
+        this.markerTimer = setTimeout(() => this.drawPageMarkers(), 120);
+      });
+      this.sizeWatch.observe(stage);
       if (this.opts.onLoad) this.opts.onLoad();
       if (restore) {
         this.host.parentElement.scrollTop = restore.scrollTop || 0;
@@ -375,24 +416,21 @@ const DocxEditor = (() => {
       return part ? part.idx.runs[id % PART_BASE] : undefined;
     }
 
-    // docx-preview styles text through "<selector> span" rules, so text typed straight into a paragraph (an empty
-    // paragraph has no spans) would get no document formatting. Copy the font rules up to the paragraph/document
-    // level so such text inherits them; real spans still match their own, more specific rules.
-    inheritRunStyles() {
-      const props = ['font-family', 'font-size', 'color', 'font-weight', 'font-style', 'text-decoration', 'letter-spacing', 'text-transform'];
-      const extra = [];
-      for (const st of this.stage.querySelectorAll('style')) {
-        let rules;
-        try { rules = st.sheet.cssRules; } catch { continue; }
-        for (const rule of rules) {
-          if (!rule.selectorText) continue;
-          const sels = rule.selectorText.split(',').map((x) => x.trim()).filter((x) => / span$/.test(x)).map((x) => x.replace(/ span$/, ''));
-          if (!sels.length) continue;
-          const decl = props.map((p) => (rule.style.getPropertyValue(p) ? `${p}: ${rule.style.getPropertyValue(p)};` : '')).join('');
-          if (decl) extra.push(`${sels.join(', ')} { ${decl} }`);
-        }
+    inheritRunStyles() { inheritRunStyles(this.stage); }
+
+    // A Word page break in this paragraph: 'before' (nothing comes before it, so the paragraph starts the next page),
+    // 'after' (the next paragraph starts the next page) or null. docx-preview draws nothing for page breaks here.
+    pageBreakIn(block) {
+      if (!block || block.tagName !== 'P' || block.dataset.ddP === undefined) return null;
+      const [pi, i] = block.dataset.ddP.split(':').map(Number);
+      const info = this.parts[pi] && this.parts[pi].idx.pinfo[i];
+      if (!info) return null;
+      let text = false;
+      for (const el of info.node.getElementsByTagNameNS(W, '*')) {
+        if (el.localName === 't' && el.textContent) text = true;
+        if (el.localName === 'br' && el.getAttributeNS(W, 'type') === 'page') return text ? 'after' : 'before';
       }
-      if (extra.length) this.stage.append(h('style', { text: extra.join('\n') }));
+      return null;
     }
 
     tagRendering() {
@@ -485,7 +523,7 @@ const DocxEditor = (() => {
         else { this.nativeDepth++; this.future = []; }
         if (e.inputType === 'insertParagraph') this.applyNextStyle();
         clearTimeout(this.markerTimer);
-        this.markerTimer = setTimeout(() => this.drawPageMarkers(), 300);
+        this.markerTimer = setTimeout(() => this.drawPageMarkers(), 120);
         if (this.opts.onChange) this.opts.onChange();
       };
       for (const a of this.areas) {
@@ -564,7 +602,7 @@ const DocxEditor = (() => {
         sel.removeAllRanges(); sel.addRange(r);
       }
       clearTimeout(this.markerTimer);
-      this.markerTimer = setTimeout(() => this.drawPageMarkers(), 300);
+      this.markerTimer = setTimeout(() => this.drawPageMarkers(), 120);
       this.nativeDepth++;
       if (this.opts.onChange) this.opts.onChange();
     }
@@ -643,37 +681,102 @@ const DocxEditor = (() => {
       if (this.opts.onChange) this.opts.onChange();
     }
 
-    // ---------- page markers in the continuous edit view (where pages would break, by height)
+    // ---------- pages: Edit looks like View (Viewers.paginate), with real pages while typing
+    // Each section is drawn as separate pages (white sheets with gaps, its header and footer on every page), and a
+    // paragraph or table that doesn't fit moves to the top of the next page, the same rule View uses. The move is
+    // a style rule (margin-top by position), so the document's own elements and formatting are never changed.
 
-    drawPageMarkers() {
+    drawPageMarkers() { this.layoutPages(); }
+
+    layoutPages() {
       if (!this.stage) return;
-      this.stage.querySelectorAll('.dd-page-marker').forEach((m) => m.remove());
-      for (const section of this.stage.querySelectorAll('section.docx')) {
+      // Not on screen (another tab, or View): sizes would be 0, so the pages stay as they are until it is shown.
+      if (!this.stage.offsetParent) return;
+      const GAP = 24; // the space between pages in View
+      // Measuring briefly removes the page spacing, which makes the document shorter for a moment; keep the scroll
+      // position so the window doesn't jump back up.
+      const scroller = this.host.parentElement;
+      const keepTop = scroller ? scroller.scrollTop : 0;
+      if (!this.pageStyle) { this.pageStyle = document.createElement('style'); this.stage.prepend(this.pageStyle); }
+      this.pageStyle.textContent = '';
+      this.stage.querySelectorAll('.dd-page-sheet, .dd-hf-clone, .dd-page-marker').forEach((m) => m.remove());
+      this.stage.querySelectorAll('section.docx.dd-paged').forEach((s) => s.classList.remove('dd-paged'));
+      this.pages = [];
+      if (this.stage.closest('.pageless')) return;
+      const rules = [];
+      const later = [];
+      [...this.stage.querySelectorAll('section.docx')].forEach((section, si) => {
+        section.dataset.ddSec = si;
+        section.classList.remove('dd-paged');
         const article = section.querySelector(':scope > article');
-        if (!article) continue;
-        // Text in columns flows side by side, so heights don't tell where pages end.
-        if ((parseInt(getComputedStyle(article).columnCount, 10) || 1) > 1) continue;
+        const pageH = parseFloat(getComputedStyle(section).minHeight) || 0; // in px (the inline value is in points)
+        // Text in columns flows side by side, so heights don't tell where pages end: such a section stays one sheet.
+        if (!article || !pageH || (parseInt(getComputedStyle(article).columnCount, 10) || 1) > 1) { this.pages.push({ section, top: 0, height: section.offsetHeight }); return; }
         const cs = getComputedStyle(section);
-        const pageH = parseFloat(section.style.minHeight) || 0;
-        if (!pageH) continue;
         const header = section.querySelector(':scope > header');
         const footer = section.querySelector(':scope > footer');
-        const usable = pageH - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - (header ? header.offsetHeight : 0) - (footer ? footer.offsetHeight : 0);
-        if (usable < 100) continue;
-        let used = 0, page = 1;
-        for (const block of article.children) {
-          const h = block.offsetHeight + parseFloat(getComputedStyle(block).marginTop) + parseFloat(getComputedStyle(block).marginBottom);
-          if (used > 0 && used + h > usable) {
-            page++;
-            used = 0;
-            const m = document.createElement('div');
-            m.className = 'dd-page-marker';
-            m.contentEditable = 'false';
-            m.dataset.page = `Page ${page}`;
-            m.style.top = `${block.offsetTop - 6}px`;
-            section.append(m);
+        const P = pageH + GAP;
+        const bottomLimit = pageH - parseFloat(cs.paddingBottom) - (footer ? footer.offsetHeight + 8 : 0);
+        const blocks = [...article.children];
+        if (!blocks.length) { this.pages.push({ section, top: 0, height: section.offsetHeight }); return; }
+        // Where text starts on a page (without the first paragraph's own top margin, which each page adds again).
+        const aTop = blocks[0].offsetTop - (parseFloat(getComputedStyle(blocks[0]).marginTop) || 0);
+        let shift = 0, page = 0, first = 0, prevBottom = null, breakNext = false;
+        blocks.forEach((b, i) => {
+          const h = b.offsetHeight;
+          const gapBefore = prevBottom === null ? null : b.offsetTop - prevBottom;
+          prevBottom = b.offsetTop + h;
+          const top = b.offsetTop + shift;
+          // A Word page break starts a new page, as in View.
+          const brk = this.pageBreakIn(b);
+          const forced = gapBefore !== null && (breakNext || brk === 'before');
+          breakNext = brk === 'after';
+          if (forced || (i > first && gapBefore !== null && top + h > page * P + bottomLimit)) {
+            const next = Math.max(page + 1, Math.floor(top / P) + 1);
+            const push = next * P + aTop + (parseFloat(getComputedStyle(b).marginTop) || 0) - top;
+            rules.push(`section.docx[data-dd-sec="${si}"] > article > :nth-child(${i + 1}) { margin-top: ${(gapBefore + push).toFixed(2)}px !important; }`);
+            shift += push;
+            page = next;
+            first = i;
+          } else if (top + h > page * P + bottomLimit) {
+            // A block taller than the page: it runs on; the next block goes on the page after it ends.
+            page = Math.max(page, Math.floor((top + h) / P));
           }
-          used += h;
+        });
+        const n = page + 1;
+        rules.push(`section.docx[data-dd-sec="${si}"] { min-height: ${n * pageH + (n - 1) * GAP}px !important; }`);
+        section.classList.add('dd-paged');
+        later.push({ section, header, footer, n, P, pageH });
+      });
+      this.pageStyle.textContent = rules.join('\n');
+      if (scroller && scroller.scrollTop !== keepTop) scroller.scrollTop = keepTop;
+      this.laidOut = `${this.stage.offsetWidth}x${this.stage.offsetHeight}`;
+      // Sheets behind the text, and the header and footer repeated on every page (copies that can't be edited:
+      // the header is edited on the first page, the footer on the last).
+      const copy = (el) => {
+        const d = document.createElement('div');
+        d.className = `dd-hf-clone ${el.className.replace(/\bdd-hf\b/, '')}`;
+        if (el.getAttribute('style')) d.setAttribute('style', el.getAttribute('style'));
+        d.innerHTML = el.innerHTML;
+        d.querySelectorAll('[id]').forEach((x) => x.removeAttribute('id'));
+        d.querySelectorAll('[contenteditable]').forEach((x) => x.removeAttribute('contenteditable'));
+        for (const x of [d, ...d.querySelectorAll('*')]) for (const k of Object.keys(x.dataset)) if (k.startsWith('dd')) delete x.dataset[k];
+        d.setAttribute('aria-hidden', 'true');
+        return d;
+      };
+      for (const { section, header, footer, n, P, pageH } of later) {
+        const footTop = footer ? footer.offsetTop - (n - 1) * P : 0;
+        for (let k = 0; k < n; k++) {
+          const sheet = document.createElement('div');
+          sheet.className = 'dd-page-sheet';
+          sheet.contentEditable = 'false';
+          sheet.style.top = `${k * P}px`;
+          sheet.style.height = `${pageH}px`;
+          section.append(sheet);
+          this.pages.push({ section, sheet, top: k * P, height: pageH });
+          const place = (el, top) => { const c = copy(el); Object.assign(c.style, { position: 'absolute', top: `${top}px`, left: `${el.offsetLeft}px`, width: `${el.offsetWidth}px`, margin: '0' }); section.append(c); };
+          if (header && k > 0) place(header, k * P + header.offsetTop);
+          if (footer && k < n - 1) place(footer, k * P + footTop);
         }
       }
     }
@@ -1496,5 +1599,5 @@ const DocxEditor = (() => {
     return 'word/document.xml';
   }
 
-  return { Editor, cleanPastedHtml, W, R, wEl, child, kids, isW, parseXml, serialize, LIST_KINDS };
+  return { Editor, inheritRunStyles, cleanPastedHtml, W, R, wEl, child, kids, isW, parseXml, serialize, LIST_KINDS };
 })();

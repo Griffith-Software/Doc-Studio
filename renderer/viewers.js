@@ -23,6 +23,8 @@ const Viewers = {
       renderChanges: true, renderComments: true, useBase64URL: true, experimental: true,
     });
     pages.querySelectorAll('a[href]').forEach(linkOut);
+    // The same text styling as Edit (DocxEditor), so lines and page breaks match between View and Edit.
+    if (typeof DocxEditor !== 'undefined') DocxEditor.inheritRunStyles(pages);
     // docx-preview can list a note twice; keep the first copy.
     for (const ol of pages.querySelectorAll('ol')) {
       const seen = new Set();
@@ -229,7 +231,8 @@ function paginate(root) {
     let split = false;
     for (const sec of root.querySelectorAll('section.docx')) {
       const art = sec.querySelector(':scope > article');
-      const pageH = parseFloat(sec.style.minHeight);
+      // The page height as drawn (the inline value is in points).
+      const pageH = parseFloat(getComputedStyle(sec).minHeight);
       if (!art || !pageH || sec.offsetHeight <= pageH + 2) continue;
       const footer = sec.querySelector(':scope > footer');
       const limit = pageH - parseFloat(getComputedStyle(sec).paddingBottom) - (footer ? footer.offsetHeight + 8 : 0);

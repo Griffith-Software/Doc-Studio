@@ -40,6 +40,7 @@ app.whenReady().then(async () => {
     fs.copyFileSync(src, other);
     win.webContents.send('app:open-path', work);
     await until(`!!(active && active.sheetView)`);
+    await run(`setMode(active, 'edit')`); // spreadsheets open in View; this suite edits
     await run(`(window.W = active, true)`);
     await wait(500);
     await run(`(${V}.opts.error = (m) => { window.lastError = m; }, true)`);
@@ -136,6 +137,7 @@ app.whenReady().then(async () => {
     // Copy the sheet into another open workbook.
     win.webContents.send('app:open-path', other);
     await until(`!!(active && active !== W && active.sheetView)`);
+    await run(`setMode(active, 'edit')`); // spreadsheets open in View; this suite edits
     await run(`(window.O = active, true)`);
     await run(`W.sheetView.copySheetTo(O.sheetView)`);
     const names = await run(`O.sheetView.wb.sheets.map(s => s.name)`);

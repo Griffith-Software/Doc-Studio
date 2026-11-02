@@ -290,6 +290,27 @@ const Shell = (() => {
       return { scroller: ed.main, builtInThumbs: true, flow: ed.main, pages: () => ed.pageEls, count: () => ed.pages.length, current: () => ed.current || 0, go: (i) => ed.pageEls[i] && ed.pageEls[i].scrollIntoView({ block: 'start' }) };
     }
     if (tab.kind === 'docx' && tab.mode === 'view' && tab.viewBox) return dom(tab.viewBox, 'section.docx', () => tab.viewBox.querySelector('.docx-wrapper'));
+    // Word documents in Edit: the editor's pages (sheets drawn behind the text); a thumbnail is that part of its section.
+    if (tab.kind === 'docx' && tab.mode === 'edit' && tab.editor && tab.editBox) {
+      const ed = tab.editor, scroller = tab.editBox;
+      const list = () => ed.pages || [];
+      const pages = () => list().map((p) => p.sheet || p.section);
+      return {
+        scroller, pages, noLayout: true,
+        count: () => list().length,
+        current: () => currentOf(scroller, pages()),
+        go: (i) => { const p = pages()[i]; if (p) scroller.scrollTop += p.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12; },
+        thumb: (i) => {
+          const pg = list()[i];
+          const box = h('div', { class: 'docx-thumb-page' });
+          box.style.cssText = `position:relative;overflow:hidden;width:${pg.section.offsetWidth}px;height:${pg.height}px;background:#fff`;
+          const c = pg.section.cloneNode(true);
+          Object.assign(c.style, { position: 'absolute', top: `-${pg.top}px`, left: '0', margin: '0' });
+          box.append(c);
+          return box;
+        },
+      };
+    }
     if (tab.kind === 'pptx' && tab.mode === 'view' && tab.viewBox) return dom(tab.viewBox, '.pp-slide', () => tab.viewBox);
     if (tab.kind === 'pptx' && tab.mode === 'edit' && tab.pptEditor) {
       const ed = tab.pptEditor;
@@ -376,11 +397,11 @@ const Shell = (() => {
         if (!pg) continue;
         const w = pg.offsetWidth || 800;
         const scale = 118 / w;
-        const clone = pg.cloneNode(true);
+        const clone = p.thumb ? p.thumb(+en.target.dataset.i) : pg.cloneNode(true);
         clone.querySelectorAll('video, audio, iframe, [contenteditable]').forEach((x) => (x.tagName === 'VIDEO' || x.tagName === 'AUDIO' || x.tagName === 'IFRAME' ? x.remove() : x.removeAttribute('contenteditable')));
         clone.removeAttribute('id'); clone.querySelectorAll('[id]').forEach((x) => x.removeAttribute('id'));
         Object.assign(clone.style, { transform: `scale(${scale})`, transformOrigin: '0 0', margin: '0', position: 'absolute', left: '0', top: '0', width: `${w}px`, pointerEvents: 'none' });
-        const holder = h('div', { class: `thumb-paper ${pg.matches('section.docx') ? 'docx-wrapper' : ''}` });
+        const holder = h('div', { class: `thumb-paper ${pg.matches('section.docx') || p.thumb ? 'docx-wrapper' : ''}` });
         holder.style.height = `${Math.round(pg.offsetHeight * scale)}px`;
         holder.append(clone);
         en.target.querySelector('.thumb-slot').replaceChildren(holder);
@@ -428,6 +449,7 @@ const Shell = (() => {
     const toolTile = (id, icon, label, sub) => { const b = h('button', { class: 'tool-tile', type: 'button' }, h('span', { class: 'tile-icon' }), h('b', { text: label }), h('small', { text: sub })); b.firstChild.innerHTML = icon; b.addEventListener('click', run(label.toLowerCase(), () => Tools[id]())); return b; };
     root.replaceChildren(h('div', { class: 'home' },
       h('div', { class: 'home-hero' }, h('img', { src: 'assets/logo.png', alt: '', width: 56, height: 56 }), h('div', {}, h('h1', { text: 'Welcome to Doc Studio' }), h('p', { class: 'lede', text: 'Open, edit and convert documents, spreadsheets, presentations, PDFs and more, keeping their original formatting. Drop a file anywhere to open it.' }))),
+      supportBanner(),
       h('h2', { text: 'Start something new' }),
       h('div', { class: 'new-row' }, card('Markdown', 'md', 'AI chats, notes and docs'), card('Document', 'docx', 'Letters, reports, résumés'), card('Spreadsheet', 'xlsx', 'Live formulas and charts'), card('Presentation', 'pptx', 'Slides and slideshows'), card('PDF', 'pdf', 'Forms, notes, signatures'), more),
       h('div', { class: 'home-cols' },
@@ -706,6 +728,17 @@ const Shell = (() => {
 
   // ---------------------------------------------------------------- settings
 
+  // Support banner (Home): Griffith Software's support address opens in the default browser; nothing is counted.
+  function supportBanner() {
+    return h('button', { type: 'button', class: 'support-card', onclick: () => desk.openSupport() },
+      h('img', { src: 'assets/megaphone.png', alt: '', width: 90, height: 66 }),
+      h('span', { class: 'support-body' },
+        h('span', { class: 'support-label', text: 'Support' }),
+        h('strong', { class: 'support-title', text: 'Support Doc Studio' }),
+        h('span', { class: 'support-text', text: 'Pay what you want, one time or monthly.' })),
+      h('span', { class: 'support-cta', text: 'Support the App →' }));
+  }
+
   async function settings() {
     const theme = await desk.theme();
     let name = ''; try { name = localStorage.getItem('docstudio.author') || ''; } catch { /* none */ }
@@ -725,6 +758,9 @@ const Shell = (() => {
       form.querySelector('.dialog-actions').before(h('div', { class: 'settings-defaults' },
         h('span', null, h('b', { text: 'AI assistants' }), h('small', { text: 'Let Claude, Gemini or Codex use Doc Studio' })),
         h('button', { type: 'button', class: 'ghost', text: 'Set up…', onclick: () => aiAssistants() })));
+      form.querySelector('.dialog-actions').before(h('div', { class: 'settings-defaults settings-support' },
+        h('span', null, h('b', { text: 'Support Doc Studio' }), h('small', { text: 'Pay what you want, one time or monthly.' })),
+        h('button', { type: 'button', class: 'support-button', text: 'Support This App', onclick: () => desk.openSupport() })));
     }
     const v = await asked;
     if (!v) return;

@@ -254,7 +254,7 @@ const Convert = (() => {
   // ---------------------------------------------------------------- spreadsheets
 
   async function workbookOf(tab) {
-    if (tab.kind === 'csv') return XLSX.read(textOf(tab), { type: 'string', raw: false });
+    if (tab.kind === 'csv') { if (tab.csvSync) await tab.csvSync(); return XLSX.read(textOf(tab), { type: 'string', raw: false }); }
     const bytes = tab.kind === 'sheet' ? await nativeBytes(tab) : tab.data;
     return XLSX.read(bytes, { type: 'array', cellStyles: true, cellNF: true, cellFormula: true, cellDates: true });
   }
