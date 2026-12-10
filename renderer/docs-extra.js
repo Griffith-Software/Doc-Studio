@@ -54,17 +54,26 @@ const DocsExtra = (() => {
     await ed.insertEquation(v.src.trim());
   }
 
-  // ---------------------------------------------------------------- pictures: select, drag to resize, options
+  // ---------------------------------------------------------------- pictures and shapes: select, resize, move, options
 
+  // The thing to select for a click: a picture, or a shape or text box (drawn by DocxFloating).
+  const pickable = (ed, t) => {
+    const el = t.closest && (t.closest('.dd-shape') || t.closest('img'));
+    if (!el || !ed.stage.contains(el) || el.closest('.dd-hf-clone')) return null;
+    if (el.tagName === 'IMG' && !el.closest('[data-dd-r]')) return null;
+    return el;
+  };
+  // The element that floats for a picture (docx-preview's box around the image) or shape.
+  const floatOf = (el) => (el.classList.contains('dd-float') ? el : el.parentElement && el.parentElement.classList.contains('dd-float') ? el.parentElement : null);
   function wirePictures(tab) {
     const ed = tab.editor;
     if (!ed || ed._picWired === ed.stage) return;
     ed._picWired = ed.stage;
     ed.stage.addEventListener('mousedown', (e) => {
-      const img = e.target.closest && e.target.closest('img');
+      const img = pickable(ed, e.target);
       document.querySelectorAll('.dd-img-sel').forEach((x) => x.classList.remove('dd-img-sel'));
       document.querySelectorAll('.dd-img-handle').forEach((x) => x.remove());
-      if (!img || !ed.stage.contains(img) || !img.closest('[data-dd-r]')) { ed.selectedImage = null; return; }
+      if (!img) { ed.selectedImage = null; return; }
       ed.selectedImage = img;
       img.classList.add('dd-img-sel');
       const handle = h('b', { class: 'dd-img-handle', title: 'Drag to resize' });
@@ -86,28 +95,98 @@ const DocsExtra = (() => {
         };
         window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
       });
+      // A picture or shape in front of or behind the text moves where it is dragged, as in Word.
+      const fl = floatOf(img);
+      if (!fl || fl.style.position !== 'absolute' || e.button !== 0) return;
+      e.preventDefault();
+      const sx = e.clientX, sy = e.clientY;
+      const l0 = parseFloat(fl.style.left) || 0, t0 = parseFloat(fl.style.top) || 0;
+      const section = fl.closest('section.docx');
+      const scale = section ? section.getBoundingClientRect().width / section.offsetWidth || 1 : 1;
+      let moved = false;
+      const move = (mv) => {
+        const dx = (mv.clientX - sx) / scale, dy = (mv.clientY - sy) / scale;
+        if (!moved && Math.hypot(dx, dy) < 3) return;
+        moved = true;
+        fl.style.left = `${l0 + dx}px`; fl.style.top = `${t0 + dy}px`;
+        document.querySelectorAll('.dd-img-handle').forEach((x) => x.remove());
+      };
+      const up = () => {
+        window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up);
+        if (!moved || !section) return;
+        const info = ed.imageInfo(img);
+        if (!info) return;
+        // Where it is now on its page, from the page's top-left corner.
+        const sr = section.getBoundingClientRect(), fr = fl.getBoundingClientRect();
+        const x = (fr.left - sr.left) / scale, y = (fr.top - sr.top) / scale;
+        const P = ed.pages && ed.pages.length > 1 ? ed.pages[1].top - ed.pages[0].top : 0;
+        const pageTop = P > 0 ? Math.floor(y / P) * P : 0;
+        run('move the picture', () => ed.setImage({ id: info.id, pos: { x: x * DocxFloating.EMU, y: (y - pageTop) * DocxFloating.EMU } }))();
+      };
+      window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
     });
     ed.stage.addEventListener('scroll', () => document.querySelectorAll('.dd-img-handle').forEach((x) => x.remove()), true);
   }
+  const WRAPS = [['inline', 'In Line with Text'], ['square', 'Square (Text Wraps Around It)'], ['topAndBottom', 'Top and Bottom'], ['front', 'In Front of Text'], ['behind', 'Behind Text']];
   async function imageOptions(ed) {
     const img = ed.selectedImage;
     if (!img || !img.isConnected) throw new Error('Click a picture first.');
     const info = ed.imageInfo(img);
     if (!info) throw new Error('This picture can\'t be changed here.');
     const inch = (emu) => (emu / 914400).toFixed(2);
-    const v = await form('Picture options', [
+    const fl = floatOf(img);
+    // Where it is on its page now (for a floating one), from the page's top-left corner.
+    let px = 0, py = 0;
+    if (fl && fl.style.position === 'absolute') {
+      const section = fl.closest('section.docx');
+      const scale = section.getBoundingClientRect().width / section.offsetWidth || 1;
+      const sr = section.getBoundingClientRect(), fr = fl.getBoundingClientRect();
+      const y = (fr.top - sr.top) / scale;
+      const P = ed.pages && ed.pages.length > 1 ? ed.pages[1].top - ed.pages[0].top : 0;
+      px = (fr.left - sr.left) / scale * DocxFloating.EMU;
+      py = (y - (P > 0 ? Math.floor(y / P) * P : 0)) * DocxFloating.EMU;
+    }
+    const fields = [
       { name: 'w', label: 'Width (inches)', type: 'number', step: '0.01', value: inch(info.cx) },
       { name: 'h', label: 'Height (inches)', type: 'number', step: '0.01', value: inch(info.cy) },
-      { name: 'lock', label: 'Keep proportions', type: 'checkbox', value: true },
+      { name: 'lock', label: 'Keep proportions', type: 'checkbox', value: !info.shape },
+      { name: 'wrap', label: 'Wrap text', type: 'select', value: info.wrap, options: WRAPS },
+      { name: 'x', label: 'From the left edge of the page (inches, in front of or behind text)', type: 'number', step: '0.05', value: inch(px) },
+      { name: 'y', label: 'From the top edge of the page (inches, in front of or behind text)', type: 'number', step: '0.05', value: inch(py) },
       { name: 'alt', label: 'Alt text (describes the picture for screen readers)', type: 'textarea', value: info.alt },
-      { name: 'l', label: 'Crop left (%)', type: 'number', step: '1', min: '0', value: info.crop.l }, { name: 'r', label: 'Crop right (%)', type: 'number', step: '1', min: '0', value: info.crop.r },
-      { name: 't', label: 'Crop top (%)', type: 'number', step: '1', min: '0', value: info.crop.t }, { name: 'b', label: 'Crop bottom (%)', type: 'number', step: '1', min: '0', value: info.crop.b },
-    ], 'Apply');
+    ];
+    if (!info.shape) fields.push({ name: 'l', label: 'Crop left (%)', type: 'number', step: '1', min: '0', value: info.crop.l }, { name: 'r', label: 'Crop right (%)', type: 'number', step: '1', min: '0', value: info.crop.r },
+      { name: 't', label: 'Crop top (%)', type: 'number', step: '1', min: '0', value: info.crop.t }, { name: 'b', label: 'Crop bottom (%)', type: 'number', step: '1', min: '0', value: info.crop.b });
+    const v = await form(info.shape ? 'Shape options' : 'Picture options', fields, 'Apply');
     if (!v) return;
     let cx = parseFloat(v.w) * 914400, cy = parseFloat(v.h) * 914400;
     if (v.lock) { const kx = cx / info.cx, ky = cy / info.cy; const k = Math.abs(kx - 1) > Math.abs(ky - 1) ? kx : ky; cx = info.cx * k; cy = info.cy * k; }
     const c = (x) => Math.max(0, Math.min(90, parseFloat(x) || 0));
-    await ed.setImage({ id: info.id, cx, cy, alt: v.alt, crop: { l: c(v.l), t: c(v.t), r: c(v.r), b: c(v.b) } });
+    const o = { id: info.id, cx, cy, alt: v.alt, wrap: v.wrap };
+    if (!info.shape) o.crop = { l: c(v.l), t: c(v.t), r: c(v.r), b: c(v.b) };
+    // A new floating place: where the boxes say (for one in front of or behind the text).
+    const nx = parseFloat(v.x) * 914400, ny = parseFloat(v.y) * 914400;
+    if ((v.wrap === 'front' || v.wrap === 'behind') && (info.wrap !== v.wrap || Math.abs(nx - px) > 9000 || Math.abs(ny - py) > 9000) && Number.isFinite(nx) && Number.isFinite(ny)) o.pos = { x: nx, y: ny };
+    await ed.setImage(o);
+  }
+  // Insert > Shape: a rectangle, oval, line, arrow... or a text box, in line with the text or floating.
+  const SHAPES = [['rect', 'Rectangle'], ['roundRect', 'Rounded Rectangle'], ['ellipse', 'Oval'], ['line', 'Line'], ['arrow', 'Arrow (Line)'], ['rightArrow', 'Block Arrow'], ['triangle', 'Triangle'], ['star5', 'Star'], ['textBox', 'Text Box']];
+  async function insertShape(ed, kind) {
+    const v = await form('Insert shape', [
+      { name: 'geom', label: 'Shape', type: 'select', value: kind || 'rect', options: SHAPES },
+      { name: 'w', label: 'Width (inches)', type: 'number', step: '0.05', min: '0.05', value: '2' },
+      { name: 'h', label: 'Height (inches; 0 for a flat line)', type: 'number', step: '0.05', min: '0', value: '1' },
+      { name: 'fill', label: 'Fill colour', type: 'color', value: '#ffffff' },
+      { name: 'line', label: 'Outline colour', type: 'color', value: '#000000' },
+      { name: 'lineW', label: 'Outline width', type: 'select', value: '12700', options: [['6350', '½ pt'], ['9525', '¾ pt'], ['12700', '1 pt'], ['19050', '1½ pt'], ['28575', '2¼ pt'], ['38100', '3 pt'], ['57150', '4½ pt']] },
+      { name: 'text', label: 'Text in the shape (optional)', type: 'textarea', value: '' },
+      { name: 'wrap', label: 'Wrap text', type: 'select', value: 'inline', options: WRAPS.filter(([k]) => k !== 'topAndBottom') },
+    ], 'Insert');
+    if (!v) return;
+    DocTools.restore();
+    const textBox = v.geom === 'textBox', arrow = v.geom === 'arrow';
+    const geom = textBox ? 'rect' : arrow ? 'line' : v.geom;
+    await ed.insertShape({ geom, textBox, arrow, w: Math.max(0.05, parseFloat(v.w) || 1) * 914400, h: Math.max(geom === 'line' ? 0 : 0.05, parseFloat(v.h) || 0) * 914400, fill: v.fill, line: v.line, lineW: +v.lineW, text: v.text, wrap: v.wrap });
   }
 
   // ---------------------------------------------------------------- dropdown chips
@@ -435,6 +514,8 @@ const DocsExtra = (() => {
       Insert: [
         it('Equation…', () => equation(ed()), en),
         it('Drawing…', async () => pic(await drawing('Drawing')), en),
+        it('Shape…', () => insertShape(ed()), en),
+        it('Text Box…', () => insertShape(ed(), 'textBox'), en),
         it('Chart…', async () => pic(await chartImage()), en),
         it('Dropdown…', () => dropdownChip(ed()), en),
         sub('Section break', [it('Next page', () => { DocTools.restore(); return ed().insertSectionBreak('nextPage'); }, en), it('Continuous', () => { DocTools.restore(); return ed().insertSectionBreak('continuous'); }, en)]),
@@ -442,7 +523,7 @@ const DocsExtra = (() => {
       Format: [
         sub('Bullets & numbering', [...LISTS.map(([k, t]) => it(t, () => listStyle(ed(), k), en)), SEP, it('Restart numbering', () => { DocTools.restore(); return ed().restartNumbering(); }, en)]),
         it('Borders & shading…', () => bordersShading(ed()), en),
-        it('Picture options…', () => imageOptions(ed()), { enabled: () => !!(tab.editor && tab.editor.selectedImage && tab.editor.selectedImage.isConnected) }),
+        it('Picture or Shape Options…', () => imageOptions(ed()), { enabled: () => !!(tab.editor && tab.editor.selectedImage && tab.editor.selectedImage.isConnected) }),
         it('Update paragraph style to match', () => { DocTools.restore(); const p = ed().caretParagraph(); if (!p) throw new Error('Click in a paragraph first.'); return ed().updateStyleToMatch(p); }, en),
       ],
       View: [

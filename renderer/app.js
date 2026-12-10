@@ -72,6 +72,54 @@ function newDocument(ext) {
   setupTab(tab).then(refreshChrome);
 }
 
+// New From Template: an untitled copy of a template (a .dotx becomes a document).
+async function newFromTemplate(file, name) {
+  let bytes = await desk.readTemplate(file);
+  if (/\.dotx$/i.test(file)) {
+    const zip = await JSZip.loadAsync(bytes);
+    const ct = await zip.file('[Content_Types].xml').async('string');
+    zip.file('[Content_Types].xml', ct.replace('wordprocessingml.template.main+xml', 'wordprocessingml.document.main+xml'));
+    bytes = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
+  }
+  untitledSeq++;
+  const data = bytes.buffer ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : bytes;
+  const tab = makeTab({ path: null, name: `${name || 'Untitled'} ${untitledSeq}.docx`, size: 0, data });
+  tab.isNew = true;
+  await setupTab(tab);
+  refreshChrome();
+}
+// The New From Template box: the saved templates, Browse for one anywhere, and the templates folder.
+async function templatePicker() {
+  const list = await desk.templates();
+  const box = h('div', { class: 'dialog template-dialog', role: 'dialog', 'aria-label': 'New From Template' }, h('h3', { text: 'New From Template' }));
+  const back = h('div', { class: 'backdrop' }, box);
+  const close = () => back.remove();
+  const rows = h('div', { class: 'template-list' });
+  if (!list.length) rows.append(h('p', { class: 'muted', text: 'No templates yet. Open a document and choose File > Save as Template to keep it here, or Browse for a .dotx or .docx file.' }));
+  for (const t of list) {
+    rows.append(h('div', { class: 'template-row' },
+      h('button', { class: 'ghost template-open', type: 'button', text: t.name, onclick: () => { close(); newFromTemplate(t.path, t.name).catch((err) => desk.error("Couldn't open the template", err.message)); } }),
+      h('button', { class: 'ghost', type: 'button', text: 'Remove', title: `Remove the template ${t.name}`, onclick: async () => { if (await desk.confirm({ type: 'question', message: `Remove the template "${t.name}"?`, detail: 'Documents made from it are not changed.', buttons: ['Remove', 'Cancel'], defaultId: 1, cancelId: 1 }) === 0) { await desk.removeTemplate(t.path); close(); templatePicker(); } } })));
+  }
+  box.append(rows, h('div', { class: 'dialog-actions' },
+    h('button', { class: 'ghost', type: 'button', text: 'Open Templates Folder', onclick: () => desk.openTemplateFolder() }),
+    h('button', { class: 'ghost', type: 'button', text: 'Browse…', onclick: async () => { const f = await desk.pickTemplate(); if (!f) return; close(); newFromTemplate(f, f.split(/[\\/]/).pop().replace(/\.(docx|dotx)$/i, '')).catch((err) => desk.error("Couldn't open the template", err.message)); } }),
+    h('button', { type: 'button', text: 'Close', onclick: close })));
+  back.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+  document.body.append(back);
+  (box.querySelector('.template-open') || box.querySelector('button')).focus();
+}
+// Save as Template: the document as it is now, kept in the templates folder.
+async function saveAsTemplate(tab) {
+  if (!tab || tab.kind !== 'docx') { flash('Save as Template works with Word documents.'); return; }
+  const v = await DocTools.form('Save as Template', [{ name: 'name', label: 'Template name', value: stem(tab.name).replace(/\s+\d+$/, '') }], 'Save');
+  if (!v || !v.name.trim()) return;
+  const bytes = await nativeBytes(tab);
+  await desk.saveTemplate(v.name.trim(), new Uint8Array(bytes));
+  flash(`Saved the template ${v.name.trim()}: File > New > From Template`);
+}
+
 function makeTab({ path, name, size, data }) {
   const ext = FORMATS.extOf(name);
   const tab = {
@@ -144,12 +192,27 @@ async function setupDocx(tab) {
   tab.printable = () => tab.viewBox.querySelector('.docx-view');
   tab.beforePrint = async () => { if (!tab.viewRendered || tab.editedSinceView) await renderDocxView(tab); };
   tab.onMode = async (mode) => {
+    // The same place in the document in View and Edit (both show the same pages).
+    const from = tab.viewBox.hidden ? tab.editBox : tab.viewBox;
+    const at = from.scrollHeight > from.clientHeight ? from.scrollTop / (from.scrollHeight - from.clientHeight) : 0;
     tab.viewBox.hidden = mode !== 'view';
     tab.editBox.hidden = mode !== 'edit';
     if (mode === 'edit' && !tab.editor) await buildDocxEditor(tab);
     else if (mode === 'edit') tab.editor.drawPageMarkers();
     if (mode === 'view' && (!tab.viewRendered || tab.editedSinceView)) await renderDocxView(tab);
-    if (mode === 'edit') { const a = tab.editHost.querySelector('article'); if (a && !tab.editHost.contains(document.activeElement)) a.focus(); }
+    if (mode === 'edit') {
+      const a = tab.editHost.querySelector('article');
+      if (a && !tab.editHost.contains(document.activeElement)) {
+        a.focus({ preventScroll: true });
+        // The caret goes in a paragraph (a document that starts with a table would otherwise get it beside the table).
+        const s = getSelection();
+        const at = s.anchorNode && (s.anchorNode.nodeType === 1 ? s.anchorNode : s.anchorNode.parentElement);
+        const first = a.querySelector('p');
+        if (first && (!at || !at.closest('p'))) { const r = document.createRange(); r.setStart(first, 0); r.collapse(true); s.removeAllRanges(); s.addRange(r); }
+      }
+    }
+    const to = mode === 'edit' ? tab.editBox : tab.viewBox;
+    to.scrollTop = at * Math.max(0, to.scrollHeight - to.clientHeight);
     tab.tools = mode === 'edit' ? tab.editTools : [];
     updateDocxInfo(tab);
   };
@@ -170,7 +233,7 @@ async function renderDocxView(tab) {
   const wasHidden = tab.viewBox.hidden;
   tab.viewBox.hidden = false;
   const view = tab.viewBox.querySelector('.docx-view');
-  if (view) { if (typeof DocxEditor !== 'undefined') DocxEditor.inheritRunStyles(view); Viewers.paginate(view); tab.viewInfo = `${view.querySelectorAll('section.docx').length} page(s)`; }
+  if (view) { if (typeof DocxEditor !== 'undefined') DocxEditor.inheritRunStyles(view); void view.offsetHeight; if (document.fonts) await document.fonts.ready; Viewers.paginate(view); if (typeof DocxFloating !== 'undefined') DocxFloating.place(view, view._ddInfo, (p) => ({ container: p.closest('section.docx'), top: 0 })); tab.viewInfo = `${view.querySelectorAll('section.docx').length} page(s)`; }
   tab.viewBox.hidden = wasHidden;
   tab.viewBox.scrollTop = scroll;
   if (!tab.viewInfo || !view) tab.viewInfo = pages;
@@ -181,14 +244,26 @@ async function renderDocxView(tab) {
 
 async function buildDocxEditor(tab) {
   tab.editHost.replaceChildren(h('div', { class: 'loading', text: 'Preparing the editor…' }));
+  const failed = (err) => { logError(err); desk.error("Couldn't change the document", err.message); };
   const editor = new DocxEditor.Editor(tab.editHost, {
-    onChange: () => { markDirty(tab); tab.everEdited = true; tab.editedSinceView = true; updateDocxInfo(tab); },
+    onChange: () => {
+      markDirty(tab); tab.everEdited = true; tab.editedSinceView = true; updateDocxInfo(tab);
+      // The page thumbnails follow the edits, a moment after typing stops.
+      clearTimeout(tab.thumbTimer);
+      tab.thumbTimer = setTimeout(() => { if (typeof Shell !== 'undefined') Shell.pagesChanged(tab); }, 1500);
+    },
+    onError: failed,
+    // A picture pasted from the clipboard (a screenshot, "Copy image").
+    onPasteImage: async (file) => { try { const { bytes, ext, width, height } = await imageForWord(file); await editor.insertImage(bytes, ext, width, height); } catch (err) { failed(err); } },
+    // Cell colour and border colour from the table's right-click menu.
+    onCellColour: (kind, cells, x, y) => colourPalette(x, y, kind, (c) => editor.cellFormat(cells, kind === 'shade' ? { shade: c } : { border: c }).catch(failed)),
     // After every (re)draw: picture handles and dropdown chips.
     onLoad: () => { if (typeof DocsExtra !== 'undefined') { DocsExtra.wirePictures(tab); DocsExtra.wireDropdowns(tab); } },
   });
   await editor.load(tab.data);
   tab.editor = editor;
   tab.editTools = docxToolbar(tab, editor);
+  headerFooterBar(tab, editor);
   document.execCommand('styleWithCSS', false, true);
   tab.editHost.addEventListener('click', (e) => {
     const a = e.target.closest('a[href]');
@@ -235,28 +310,26 @@ function docxToolbar(tab, editor) {
 
   const fonts = ['Calibri', 'Cambria', 'Aptos', 'Arial', 'Georgia', 'Segoe UI', 'Times New Roman', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Garamond', 'Courier New', 'Consolas'];
   const fontSel = h('select', { class: 'tool-select font-select', title: 'Font', 'aria-label': 'Font' }, h('option', { value: '', text: 'Font' }), fonts.map((f) => h('option', { value: f, text: f })));
-  fontSel.addEventListener('change', () => { if (fontSel.value && restore()) { document.execCommand('fontName', false, fontSel.value); changed(); } });
+  fontSel.addEventListener('change', () => { if (fontSel.value && restore() && DocTools.applyStyle('font-family', fontSel.value)) changed(); });
+  // Every font installed on this PC, after the common ones.
+  desk.fonts().then((all) => {
+    const more = all.filter((f) => !fonts.includes(f)).sort((a, b) => a.localeCompare(b));
+    if (!more.length) return;
+    fontSel.append(h('option', { value: '', text: '──────────', disabled: true }), ...more.map((f) => h('option', { value: f, text: f })));
+    fonts.push(...more);
+  }).catch(() => { /* the common fonts are still there */ });
   const sizes = [8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72];
   const sizeSel = h('select', { class: 'tool-select size-select', title: 'Font size', 'aria-label': 'Font size' }, h('option', { value: '', text: 'Size' }), sizes.map((z) => h('option', { value: z, text: z })));
-  sizeSel.addEventListener('change', () => {
-    if (!sizeSel.value || !restore()) return;
-    // execCommand only knows sizes 1-7: apply 7, then turn those into the chosen point size.
-    document.execCommand('fontSize', false, '7');
-    editor.stage.querySelectorAll('article [style*="xxx-large"], article font[size="7"]').forEach((el) => {
-      if (el.tagName === 'FONT') { const sp = document.createElement('span'); sp.style.fontSize = `${sizeSel.value}pt`; while (el.firstChild) sp.append(el.firstChild); el.replaceWith(sp); }
-      else el.style.fontSize = `${sizeSel.value}pt`;
-    });
-    changed();
-  });
+  // The size applies to the selected text, or with nothing selected to what is typed next.
+  sizeSel.addEventListener('change', () => { if (sizeSel.value && restore() && DocTools.applyStyle('font-size', `${sizeSel.value}pt`)) changed(); });
 
-  const color = h('input', { type: 'color', class: 'tool-color', title: 'Text colour', value: '#c0392b' });
-  color.addEventListener('change', () => { if (restore()) { document.execCommand('foreColor', false, color.value); changed(); } });
-  const hilite = h('input', { type: 'color', class: 'tool-color', title: 'Highlight', value: '#fff176' });
-  hilite.addEventListener('change', () => { if (restore()) { document.execCommand('hiliteColor', false, hilite.value); changed(); } });
+  // Text and highlight colour: the button applies the current colour, its arrow picks another (as in Word).
+  const color = colourButton('text', (c) => { if (restore() && DocTools.applyStyle('color', c || '#000000')) changed(); });
+  const hilite = colourButton('highlight', (c) => { if (restore() && DocTools.applyStyle('background-color', c || 'transparent')) changed(); });
 
-  const structural = (fn) => async () => {
+  const structural = (fn) => async (...args) => {
     restore();
-    try { await fn(); } catch (err) { logError(err); desk.error("Couldn't change the document", err.message); }
+    try { await fn(...args); } catch (err) { logError(err); desk.error("Couldn't change the document", err.message); }
   };
 
   const imageInput = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp', hidden: true });
@@ -345,6 +418,93 @@ function docxToolbar(tab, editor) {
     if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); insertLink(); }
   });
   return tools;
+}
+
+// The Header & Footer bar, shown while the caret is in a header or footer (as in Word): page numbers, a different
+// first page, and a way back to the main text.
+function headerFooterBar(tab, editor) {
+  const first = h('input', { type: 'checkbox' });
+  const toBody = () => {
+    const p = editor.stage.querySelector('section.docx > article p');
+    if (!p) return;
+    const r = document.createRange();
+    r.selectNodeContents(p); r.collapse(true);
+    p.closest('[contenteditable="true"]').focus();
+    getSelection().removeAllRanges(); getSelection().addRange(r);
+  };
+  const bar = h('div', { class: 'hf-bar', hidden: true },
+    h('b', { text: 'Header & Footer' }),
+    h('button', { class: 'ghost', type: 'button', text: 'Page Numbers…', onclick: () => DocTools.pageNumbers(editor).catch((err) => desk.error("Couldn't add page numbers", err.message)) }),
+    h('label', null, first, h('span', { text: 'Different First Page' })),
+    h('span', { class: 'spacer' }),
+    h('button', { type: 'button', text: 'Close Header and Footer', onclick: toBody }));
+  bar.addEventListener('mousedown', (e) => { if (e.target.tagName !== 'INPUT') e.preventDefault(); });
+  first.addEventListener('change', () => editor.setDifferentFirstPage(first.checked).then(() => editor.focusHeaderFooter('header')).catch((err) => desk.error("Couldn't change the header", err.message)));
+  tab.editHost.parentElement.insertBefore(bar, tab.editHost);
+  document.addEventListener('selectionchange', () => {
+    if (!bar.isConnected || tab !== active || tab.mode !== 'edit' || !editor.stage) return;
+    const n = getSelection().anchorNode;
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    const inHF = !!(el && editor.stage.contains(el) && el.closest('section.docx > header, section.docx > footer'));
+    if (inHF && bar.hidden) first.checked = editor.differentFirstPage();
+    if (!inHF && document.activeElement && bar.contains(document.activeElement)) return;
+    bar.hidden = !inHF;
+  });
+}
+
+// Simple colour choices, as in Word: text colours, highlighter colours, and light cell shades.
+const PALETTES = {
+  text: [['Black', '#000000'], ['Dark Grey', '#595959'], ['Grey', '#A6A6A6'], ['Dark Red', '#C00000'], ['Red', '#FF0000'], ['Orange', '#ED7D31'], ['Gold', '#BF8F00'], ['Green', '#00B050'], ['Dark Green', '#375623'], ['Teal', '#008080'], ['Blue', '#0070C0'], ['Dark Blue', '#002060'], ['Purple', '#7030A0'], ['Pink', '#FF3399'], ['Brown', '#843C0C'], ['White', '#FFFFFF']],
+  highlight: [['Yellow', '#FFFF00'], ['Bright Green', '#00FF00'], ['Turquoise', '#00FFFF'], ['Pink', '#FF00FF'], ['Blue', '#0000FF'], ['Red', '#FF0000'], ['Dark Blue', '#000080'], ['Teal', '#008080'], ['Green', '#008000'], ['Violet', '#800080'], ['Dark Red', '#800000'], ['Dark Yellow', '#808000'], ['Grey', '#808080'], ['Light Grey', '#C0C0C0'], ['Black', '#000000']],
+  shade: [['Light Grey', '#F2F2F2'], ['Grey', '#D9D9D9'], ['Dark Grey', '#A6A6A6'], ['Light Blue', '#DEEAF6'], ['Blue', '#BDD6EE'], ['Light Green', '#E2EFD9'], ['Green', '#C5E0B3'], ['Light Yellow', '#FFF2CC'], ['Yellow', '#FFE599'], ['Light Orange', '#FBE4D5'], ['Orange', '#F7CAAC'], ['Light Red', '#FFCCCC'], ['Light Purple', '#E4DFEC'], ['Purple', '#CCC0DA'], ['Black', '#000000']],
+};
+PALETTES.border = PALETTES.text;
+const NO_COLOUR = { text: 'Automatic', highlight: 'No Highlight', shade: 'No Colour', border: 'No Border' };
+// A small palette popup at (x, y); onPick(colour) with null for the "none" choice.
+function colourPalette(x, y, kind, onPick) {
+  document.querySelectorAll('.colour-pop').forEach((p) => p.remove());
+  const pop = h('div', { class: 'colour-pop', role: 'dialog', 'aria-label': 'Colours' });
+  const done = (c) => { pop.remove(); onPick(c); };
+  pop.append(h('button', { class: 'colour-none', type: 'button', text: NO_COLOUR[kind], onclick: () => done(null) }));
+  const grid = h('div', { class: 'colour-grid' });
+  for (const [name, c] of PALETTES[kind]) {
+    const b = h('button', { class: 'colour-swatch', type: 'button', title: name, 'aria-label': name, onclick: () => done(c) });
+    b.style.background = c;
+    grid.append(b);
+  }
+  const custom = h('input', { type: 'color', class: 'colour-custom-input', value: '#4472C4' });
+  custom.addEventListener('change', () => done(custom.value));
+  pop.append(grid, h('label', { class: 'colour-custom' }, custom, h('span', { text: 'More Colours…' })));
+  pop.addEventListener('mousedown', (e) => { if (e.target !== custom) e.preventDefault(); });
+  document.body.append(pop);
+  const r = pop.getBoundingClientRect();
+  pop.style.left = `${Math.max(4, Math.min(x, innerWidth - r.width - 4))}px`;
+  pop.style.top = `${Math.max(4, Math.min(y, innerHeight - r.height - 4))}px`;
+  const away = (e) => { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('mousedown', away, true); document.removeEventListener('keydown', esc, true); } };
+  const esc = (e) => { if (e.key === 'Escape') { pop.remove(); document.removeEventListener('mousedown', away, true); document.removeEventListener('keydown', esc, true); } };
+  setTimeout(() => { document.addEventListener('mousedown', away, true); document.addEventListener('keydown', esc, true); });
+  return pop;
+}
+// A split button: the main part applies the current colour, the arrow opens the palette. The colour is remembered.
+function colourButton(kind, apply) {
+  const key = `docstudio.colour.${kind}`;
+  const fallback = { text: '#C00000', highlight: '#FFFF00' }[kind];
+  let current = (() => { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } })();
+  const title = kind === 'text' ? 'Text Colour' : 'Highlight Colour';
+  const bar = h('span', { class: 'colour-bar' });
+  const main = h('button', { class: 'tool colour-main', type: 'button', title, 'aria-label': title });
+  main.innerHTML = kind === 'text' ? '<span class="colour-letter">A</span>' : ICONS.highlighter;
+  main.append(bar);
+  const paint = () => { bar.style.background = current || 'transparent'; bar.classList.toggle('none', !current); };
+  paint();
+  const arrow = h('button', { class: 'tool colour-arrow', type: 'button', title: `${title} Choices`, 'aria-label': `${title} Choices`, text: '▾' });
+  for (const b of [main, arrow]) b.addEventListener('mousedown', (e) => e.preventDefault());
+  main.addEventListener('click', () => apply(current));
+  arrow.addEventListener('click', () => {
+    const r = arrow.getBoundingClientRect();
+    colourPalette(r.left - 30, r.bottom + 4, kind, (c) => { current = c; try { localStorage.setItem(key, c || ''); } catch { /* not kept */ } paint(); apply(c); });
+  });
+  return h('span', { class: 'tool-split' }, main, arrow);
 }
 
 // Word takes PNG/JPEG/GIF/BMP pictures; anything else is converted to PNG first.
@@ -1950,14 +2110,41 @@ function preparePrint() {
 }
 function endPrint() { document.body.classList.remove('has-print'); const r = $('#print-root'); if (r) r.replaceChildren(); }
 
+// Print shows a preview of the pages first (as Word's Print page does), then Windows' print dialog.
 async function doPrint() {
   if (active && active.beforePrint) await active.beforePrint();
+  if (!preparePrint()) return;
+  let pdf = null;
+  try { pdf = await desk.printPreview(); } catch (err) { logError(err); }
+  endPrint();
+  if (!pdf) return printNow();
+  const url = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
+  const pages = (() => { try { return (new TextDecoder('latin1').decode(pdf).match(/\/Type\s*\/Page[^s]/g) || []).length; } catch { return 0; } })();
+  const back = h('div', { class: 'backdrop print-preview-back' });
+  const close = () => { back.remove(); URL.revokeObjectURL(url); };
+  const box = h('div', { class: 'dialog print-preview', role: 'dialog', 'aria-label': 'Print Preview' },
+    h('div', { class: 'print-preview-head' }, h('h3', { text: 'Print Preview' }), h('span', { class: 'muted', text: pages ? `${pages} page${pages === 1 ? '' : 's'}` : '' })),
+    h('iframe', { class: 'print-preview-frame', src: `${url}#toolbar=0&view=FitH`, title: 'Print preview' }),
+    h('div', { class: 'dialog-actions' },
+      h('button', { class: 'ghost', type: 'button', text: 'Close', onclick: close }),
+      h('button', { class: 'ghost', type: 'button', text: 'Save as PDF…', onclick: () => { close(); doExportPdf(); } }),
+      h('button', { type: 'button', text: 'Print…', onclick: () => { close(); printNow(); } })));
+  back.append(box);
+  back.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+  document.body.append(back);
+  box.querySelector('button:last-child').focus();
+}
+async function printNow() {
   if (!preparePrint()) return;
   flash('Opening the print dialog…');
   const r = await desk.print();
   endPrint();
   if (r && (r.reason === 'no-response' || r.reason === 'no-printers')) {
     const c = await desk.confirm({ type: 'warning', message: r.reason === 'no-printers' ? 'No printer is set up on this PC.' : "Windows' printing service isn't answering.", detail: r.reason === 'no-printers' ? 'Add a printer in Windows Settings, or save the document as a PDF instead.' : 'A printer driver may be stuck. You can save the document as a PDF and print that later, or restart the PC and try again.', buttons: ['Export as PDF…', 'Cancel'], defaultId: 0, cancelId: 1 });
+    if (c === 0) await doExportPdf();
+  } else if (r && !r.ok && r.reason && r.reason !== 'cancelled') {
+    const c = await desk.confirm({ type: 'warning', message: "The document couldn't be sent to the printer.", detail: `Windows said: ${r.reason}. You can save the document as a PDF and print that instead.`, buttons: ['Export as PDF…', 'Cancel'], defaultId: 0, cancelId: 1 });
     if (c === 0) await doExportPdf();
   }
 }
@@ -1982,6 +2169,28 @@ function localPath(dir, rel) {
   return resolvePath(dir.replace(/\\/g, '/') + '/', clean.replace(/\\/g, '/')).replace(/\//g, '\\');
 }
 function fileUrl(p) { return 'file:///' + p.replace(/\\/g, '/').split('/').map((s, i) => (i === 0 ? s : encodeURIComponent(s))).join('/'); }
+
+// Title case for menu items, dialog titles and labels: every word capitalized except a/an/the, and/but/or/nor
+// and short prepositions (unless first or last). Only all-lowercase words change, so names like PDF, OpenDocument
+// or .docx keep their own casing; file paths and the "lowercase" example item are left alone.
+const SMALL_WORDS = new Set(['a', 'an', 'the', 'and', 'but', 'or', 'nor', 'of', 'to', 'in', 'on', 'at', 'by', 'for', 'with', 'from', 'as', 'per', 'via', 'vs']);
+function titleCase(text) {
+  const s = String(text == null ? '' : text);
+  // List-style examples (a. b. c., i. ii. iii.) keep their letters.
+  if (!s || /\\|^[A-Za-z]:\/|^\.{0,2}\//.test(s) || s === 'lowercase' || /^[a-z]{1,4}[.)](\s|$)/.test(s)) return s;
+  const words = s.split(/(\s+)/);
+  const idx = words.map((w, i) => (/\S/.test(w) ? i : -1)).filter((i) => i >= 0);
+  const first = idx[0], last = idx[idx.length - 1];
+  return words.map((w, i) => {
+    const m = /^([("“'‘]*)([a-z][a-z'’-]*)(.*)$/.exec(w);
+    if (!m) return w;
+    const [, pre, word, post] = m;
+    // A word right after an opening bracket or a colon starts a phrase of its own.
+    const starts = i === first || pre.length > 0 || /[:—–]$/.test(words[i - 2] || '');
+    if (!starts && i !== last && SMALL_WORDS.has(word)) return w;
+    return pre + word.split('-').map((x) => (x ? x[0].toUpperCase() + x.slice(1) : x)).join('-') + post;
+  }).join('');
+}
 
 let flashTimer = null;
 function flash(msg) {

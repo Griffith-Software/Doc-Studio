@@ -94,7 +94,7 @@ app.whenReady().then(async () => {
     const docs = await run(`Shell.searchDocs(${JSON.stringify(path.basename(process.env.DOCSTUDIO_DOCX).slice(0, 6))}).then((r) => r.map((x) => x.name))`);
     check('search finds documents', docs.length >= 1, docs);
     await run(`(document.querySelector('#menu-search').value = 'word count', Menus.search('word count'), true)`);
-    check('search finds commands', await until(`!document.querySelector('#menu-results').hidden && [...document.querySelectorAll('#menu-results .menu-label')].some((x) => x.textContent === 'Word count')`, 4000));
+    check('search finds commands', await until(`!document.querySelector('#menu-results').hidden && [...document.querySelectorAll('#menu-results .menu-label')].some((x) => x.textContent === 'Word Count')`, 4000));
     await run(`(document.querySelector('#menu-results').hidden = true, document.querySelector('#menu-search').value = '', true)`);
 
     // Menus: under More while viewing, as a menu bar while editing.

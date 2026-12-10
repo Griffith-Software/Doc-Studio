@@ -205,25 +205,97 @@ const DocTools = (() => {
   });
   document.addEventListener('keydown', (e) => { if (painter && e.key === 'Escape') stopPaint(); });
 
+  // ---------------------------------------------------------------- font, size and colours on the selection
+
+  // Apply one CSS property (font-size, font-family, color, background-color) to the selected text, piece by piece,
+  // so it wins over any formatting the text already had (such as a size of its own from a table). With nothing
+  // selected it applies to what is typed next: an empty span holding a zero-width space takes the caret.
+  const ZW = '​';
+  function applyStyle(prop, value) {
+    if (!restore()) { flash('Click in the document first.'); return false; }
+    const sel = getSelection();
+    const r = sel.getRangeAt(0);
+    const root = editableAt();
+    if (!root) return false;
+    const changed = () => root.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'formatFontName' }));
+    if (r.collapsed) {
+      const at = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer;
+      let span = at && at.dataset && at.dataset.ddTyping !== undefined && at.textContent === ZW ? at : null;
+      if (!span) {
+        span = document.createElement('span');
+        span.dataset.ddTyping = '';
+        span.textContent = ZW;
+        r.insertNode(span);
+      }
+      span.style.setProperty(prop, value);
+      const nr = document.createRange();
+      nr.setStart(span.firstChild, 1);
+      nr.collapse(true);
+      sel.removeAllRanges(); sel.addRange(nr);
+      changed();
+      return true;
+    }
+    const base = r.commonAncestorContainer.nodeType === 3 ? r.commonAncestorContainer.parentNode : r.commonAncestorContainer;
+    const texts = [];
+    const walker = document.createTreeWalker(base, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (!n.data.length || !r.intersectsNode(n) || !root.contains(n) || n.parentElement.closest('[contenteditable="false"]')) continue;
+      texts.push(n);
+    }
+    const sc = r.startContainer, so = r.startOffset, ec = r.endContainer, eo = r.endOffset;
+    const parts = [];
+    for (let n of texts) {
+      const a = n === sc ? so : 0, b = n === ec ? eo : n.data.length;
+      if (a >= b) continue;
+      if (b < n.data.length) n.splitText(b);
+      if (a > 0) n = n.splitText(a);
+      parts.push(n);
+    }
+    for (const t of parts) {
+      const p = t.parentElement;
+      if (p.tagName === 'SPAN' && p.childNodes.length === 1 && p !== root) p.style.setProperty(prop, value);
+      else { const span = document.createElement('span'); span.style.setProperty(prop, value); t.before(span); span.append(t); }
+    }
+    if (parts.length) {
+      const nr = document.createRange();
+      nr.setStart(parts[0], 0);
+      nr.setEnd(parts[parts.length - 1], parts[parts.length - 1].data.length);
+      sel.removeAllRanges(); sel.addRange(nr);
+    }
+    changed();
+    return true;
+  }
+  // Once something is typed into such a span the zero-width space goes; an unused one goes when the caret leaves.
+  document.addEventListener('input', (e) => {
+    const root = e.target.closest && e.target.closest('[contenteditable="true"]');
+    if (!root) return;
+    for (const span of root.querySelectorAll('span[data-dd-typing]')) {
+      if (span.textContent === ZW) continue;
+      const w = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) { let i; while ((i = n.data.indexOf(ZW)) >= 0) n.deleteData(i, 1); }
+      delete span.dataset.ddTyping;
+    }
+  });
+  document.addEventListener('selectionchange', () => {
+    const sel = getSelection();
+    const at = sel.rangeCount && sel.anchorNode && (sel.anchorNode.nodeType === 3 ? sel.anchorNode.parentElement : sel.anchorNode);
+    for (const span of document.querySelectorAll('span[data-dd-typing]')) if (span.textContent === ZW && span !== at && !span.contains(at)) span.remove();
+  });
+  function fontSizeAtCaret() {
+    const sel = getSelection();
+    const n = sel.rangeCount && sel.anchorNode;
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    return el ? Math.round(parseFloat(getComputedStyle(el).fontSize) * 0.75 * 2) / 2 : 11;
+  }
+
   // ---------------------------------------------------------------- font size − / +
 
   const SIZES = [6, 7, 8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 32, 36, 40, 44, 48, 54, 60, 66, 72, 80, 88, 96];
   function stepFontSize(dir) {
     if (!restore()) return;
-    const sel = getSelection();
-    const n = sel.anchorNode;
-    const el = n && (n.nodeType === 1 ? n : n.parentElement);
-    const cur = Math.round(parseFloat(getComputedStyle(el).fontSize) * 0.75 * 2) / 2;
+    const cur = fontSizeAtCaret();
     const next = dir > 0 ? SIZES.find((s) => s > cur) || cur + 2 : [...SIZES].reverse().find((s) => s < cur) || Math.max(1, cur - 1);
-    if (sel.getRangeAt(0).collapsed) { flash(`Select text to change its size (now ${cur} pt)`); return; }
-    document.execCommand('styleWithCSS', false, true);
-    document.execCommand('fontSize', false, '7');
-    const root = editableAt();
-    root.querySelectorAll('[style*="xxx-large"], font[size="7"]').forEach((x) => {
-      if (x.tagName === 'FONT') { const sp = document.createElement('span'); sp.style.fontSize = `${next}pt`; while (x.firstChild) sp.append(x.firstChild); x.replaceWith(sp); } else x.style.fontSize = `${next}pt`;
-    });
-    root.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'formatFontSize' }));
-    flash(`${next} pt`);
+    if (applyStyle('font-size', `${next}pt`)) flash(`${next} pt`);
   }
 
   // ---------------------------------------------------------------- document outline
@@ -388,7 +460,20 @@ const DocTools = (() => {
       cell.addEventListener('mousedown', (e) => { e.preventDefault(); panel.remove(); onPick(r, c); });
       grid.append(cell);
     }
-    panel.append(grid, label);
+    // Any size, as in Word's Insert Table box.
+    const more = h('button', { class: 'ghost grid-more', type: 'button', text: 'Insert Table…' });
+    more.addEventListener('mousedown', async (e) => {
+      e.preventDefault();
+      panel.remove();
+      const v = await form('Insert Table', [
+        { name: 'cols', label: 'Number of Columns', type: 'number', min: '1', value: 2 },
+        { name: 'rows', label: 'Number of Rows', type: 'number', min: '1', value: 2 },
+      ], 'Insert');
+      if (!v) return;
+      const n = (x, max) => Math.max(1, Math.min(max, Math.round(+x) || 1));
+      onPick(n(v.rows, 500), n(v.cols, 63));
+    });
+    panel.append(grid, label, more);
     const rr = anchor.getBoundingClientRect();
     panel.style.left = `${rr.left}px`;
     panel.style.top = `${rr.bottom + 4}px`;
@@ -402,17 +487,17 @@ const DocTools = (() => {
   const IN = 1440; // twips per inch
   function form(title, fields, okText) {
     return new Promise((resolve) => {
-      const box = h('form', { class: 'dialog form-dialog' }, h('h3', { text: title }));
+      const box = h('form', { class: 'dialog form-dialog' }, h('h3', { text: titleCase(title) }));
       const els = {};
       for (const f of fields) {
         let input;
-        if (f.type === 'select') input = h('select', { name: f.name }, f.options.map(([v, t]) => h('option', { value: v, text: t })));
+        if (f.type === 'select') input = h('select', { name: f.name }, f.options.map(([v, t]) => h('option', { value: v, text: titleCase(t) })));
         else if (f.type === 'checkbox') input = h('input', { type: 'checkbox', name: f.name });
         else if (f.type === 'textarea') input = h('textarea', { name: f.name, rows: 4 });
         else input = h('input', { type: f.type || 'text', name: f.name, step: f.step || null, min: f.min ?? null });
         if (f.type === 'checkbox') input.checked = !!f.value; else input.value = f.value ?? '';
         els[f.name] = input;
-        box.append(f.type === 'checkbox' ? h('label', { class: 'check-row' }, input, h('span', { text: f.label })) : h('label', null, h('span', { text: f.label }), input));
+        box.append(f.type === 'checkbox' ? h('label', { class: 'check-row' }, input, h('span', { text: titleCase(f.label) })) : h('label', null, h('span', { text: titleCase(f.label) }), input));
       }
       const back = h('div', { class: 'backdrop' }, box);
       const done = (v) => { back.remove(); resolve(v); };
@@ -426,21 +511,33 @@ const DocTools = (() => {
     });
   }
   const PAPER = { letter: ['Letter (8.5" × 11")', 12240, 15840], legal: ['Legal (8.5" × 14")', 12240, 20160], tabloid: ['Tabloid (11" × 17")', 15840, 24480], statement: ['Statement (5.5" × 8.5")', 7920, 12240], executive: ['Executive (7.25" × 10.5")', 10440, 15120], a3: ['A3 (29.7 × 42 cm)', 16838, 23811], a4: ['A4 (21 × 29.7 cm)', 11906, 16838], a5: ['A5 (14.8 × 21 cm)', 8391, 11906], b5: ['B5 (17.6 × 25 cm)', 9979, 14175] };
+  // Word's margin presets: top, bottom, left, right in inches.
+  const MARGINS = { normal: [1, 1, 1, 1], narrow: [0.5, 0.5, 0.5, 0.5], moderate: [1, 1, 0.75, 0.75], wide: [1, 1, 2, 2], custom: null };
+  const MARGIN_NAMES = { normal: 'Normal (1")', narrow: 'Narrow (0.5")', moderate: 'Moderate (1" × 0.75")', wide: 'Wide (1" × 2")', custom: 'Custom' };
   async function pageSetup(ed) {
     const cur = ed.pageSetupInfo();
     const portrait = [Math.min(cur.width, cur.height), Math.max(cur.width, cur.height)];
     const match = Object.entries(PAPER).find(([, [, w, hh]]) => Math.abs(w - portrait[0]) < 60 && Math.abs(hh - portrait[1]) < 60);
     const inch = (t) => (t / IN).toFixed(2);
-    const v = await form('Page setup', [
+    const m = cur.margins;
+    const preset = Object.entries(MARGINS).find(([, x]) => x && [x[0], x[1], x[2], x[3]].every((val, i) => Math.abs(val * IN - [m.top, m.bottom, m.left, m.right][i]) < 20));
+    const pending = form('Page Setup', [
       { name: 'orientation', label: 'Orientation', type: 'select', value: cur.orientation, options: [['portrait', 'Portrait'], ['landscape', 'Landscape']] },
-      { name: 'paper', label: 'Paper size', type: 'select', value: match ? match[0] : 'custom', options: [...Object.entries(PAPER).map(([k, [t]]) => [k, t]), ['custom', `Current (${inch(portrait[0])}" × ${inch(portrait[1])}")`]] },
-      { name: 'top', label: 'Top margin (inches)', type: 'number', step: '0.05', min: '0', value: inch(cur.margins.top) },
-      { name: 'bottom', label: 'Bottom margin (inches)', type: 'number', step: '0.05', min: '0', value: inch(cur.margins.bottom) },
-      { name: 'left', label: 'Left margin (inches)', type: 'number', step: '0.05', min: '0', value: inch(cur.margins.left) },
-      { name: 'right', label: 'Right margin (inches)', type: 'number', step: '0.05', min: '0', value: inch(cur.margins.right) },
+      { name: 'paper', label: 'Paper Size', type: 'select', value: match ? match[0] : 'custom', options: [...Object.entries(PAPER).map(([k, [t]]) => [k, t]), ['custom', `Current (${inch(portrait[0])}" × ${inch(portrait[1])}")`]] },
+      { name: 'preset', label: 'Margins', type: 'select', value: preset ? preset[0] : 'custom', options: Object.entries(MARGIN_NAMES) },
+      { name: 'top', label: 'Top Margin (Inches)', type: 'number', step: '0.05', min: '0', value: inch(m.top) },
+      { name: 'bottom', label: 'Bottom Margin (Inches)', type: 'number', step: '0.05', min: '0', value: inch(m.bottom) },
+      { name: 'left', label: 'Left Margin (Inches)', type: 'number', step: '0.05', min: '0', value: inch(m.left) },
+      { name: 'right', label: 'Right Margin (Inches)', type: 'number', step: '0.05', min: '0', value: inch(m.right) },
       { name: 'columns', label: 'Columns', type: 'select', value: String(cur.columns || 1), options: [['1', 'One'], ['2', 'Two'], ['3', 'Three']] },
-      { name: 'color', label: 'Page colour', type: 'color', value: cur.color || '#ffffff' },
+      { name: 'color', label: 'Page Colour', type: 'color', value: cur.color || '#ffffff' },
     ], 'Apply');
+    // Picking a preset fills in the four margins (as Word's Margins menu); typing a margin makes it Custom.
+    const dlg = [...document.querySelectorAll('.form-dialog')].pop();
+    const field = (n) => dlg.querySelector(`[name="${n}"]`);
+    field('preset').addEventListener('change', () => { const x = MARGINS[field('preset').value]; if (x) ['top', 'bottom', 'left', 'right'].forEach((k, i) => { field(k).value = x[i].toFixed(2); }); });
+    for (const k of ['top', 'bottom', 'left', 'right']) field(k).addEventListener('input', () => { field('preset').value = 'custom'; });
+    const v = await pending;
     if (!v) return;
     const size = v.paper === 'custom' ? portrait : [PAPER[v.paper][1], PAPER[v.paper][2]];
     const tw = (x) => Math.max(0, Math.round(parseFloat(x) * IN) || 0);
@@ -474,6 +571,52 @@ const DocTools = (() => {
     const p = ed.caretParagraph();
     if (!p || !p.closest('td,th')) { flash('Click inside a table cell first.'); return; }
     return ed.tableOp(op);
+  }
+  // Table Properties for the selected cells: row height, column width, cell margins, vertical alignment.
+  async function tableProperties(ed, cells) {
+    const cur = ed.tablePropsOf(cells[0]);
+    if (!cur) { flash('Click inside a table cell first.'); return; }
+    const inch = (t) => (t == null ? '' : (t / IN).toFixed(2));
+    const v = await form('Table Properties', [
+      { name: 'height', label: 'Row Height (Inches; Empty Fits the Text)', type: 'number', step: '0.01', min: '0', value: cur.height ? inch(cur.height) : '' },
+      { name: 'rule', label: 'Row Height Is', type: 'select', value: cur.rule, options: [['atLeast', 'At Least (Grows With the Text)'], ['exact', 'Exactly (Extra Text Is Cut Off)']] },
+      { name: 'width', label: 'Column Width (Inches)', type: 'number', step: '0.01', min: '0.25', value: inch(cur.width) },
+      { name: 'vAlign', label: 'Text in the Cell', type: 'select', value: cur.vAlign === 'both' ? 'top' : cur.vAlign, options: [['top', 'Top'], ['center', 'Centre'], ['bottom', 'Bottom']] },
+      { name: 'top', label: 'Cell Margin Top (Inches; Empty Uses the Table’s)', type: 'number', step: '0.01', min: '0', value: inch(cur.margins.top) },
+      { name: 'bottom', label: 'Cell Margin Bottom (Inches)', type: 'number', step: '0.01', min: '0', value: inch(cur.margins.bottom) },
+      { name: 'left', label: 'Cell Margin Left (Inches)', type: 'number', step: '0.01', min: '0', value: inch(cur.margins.left) },
+      { name: 'right', label: 'Cell Margin Right (Inches)', type: 'number', step: '0.01', min: '0', value: inch(cur.margins.right) },
+    ], 'Apply');
+    if (!v) return;
+    const tw = (x) => (x === '' || x == null ? null : Math.max(0, Math.round(parseFloat(x) * IN) || 0));
+    const o = { height: tw(v.height) || 0, rule: v.rule, vAlign: v.vAlign, margins: { top: tw(v.top), bottom: tw(v.bottom), left: tw(v.left), right: tw(v.right) } };
+    const w = tw(v.width);
+    if (w && Math.abs(w - cur.width) > 10) o.width = w;
+    await ed.setTableProps(cells, o);
+  }
+  // Borders for the selected cells: style, width, colour and which lines.
+  const BORDER_STYLES = [['single', 'Solid'], ['dashed', 'Dashed'], ['dashSmallGap', 'Small Dashes'], ['dotted', 'Dotted'], ['double', 'Double'], ['none', 'No Border']];
+  async function tableBorders(ed, cells) {
+    const v = await form('Table Borders', [
+      { name: 'style', label: 'Style', type: 'select', value: 'single', options: BORDER_STYLES },
+      { name: 'size', label: 'Width', type: 'select', value: '4', options: [['2', '¼ pt'], ['4', '½ pt'], ['6', '¾ pt'], ['8', '1 pt'], ['12', '1½ pt'], ['18', '2¼ pt'], ['24', '3 pt'], ['36', '4½ pt']] },
+      { name: 'color', label: 'Colour', type: 'color', value: '#000000' },
+      { name: 'apply', label: 'Lines', type: 'select', value: 'all', options: [['all', 'All Borders'], ['outside', 'Outside Borders'], ['inside', 'Inside Borders'], ['top', 'Top Border'], ['bottom', 'Bottom Border'], ['left', 'Left Border'], ['right', 'Right Border'], ['insideH', 'Inside Horizontal (Between Rows)'], ['insideV', 'Inside Vertical (Between Columns)']] },
+    ], 'Apply');
+    if (!v) return;
+    await ed.cellBorders(cells, { style: v.style, size: +v.size, color: v.color, apply: v.apply });
+  }
+
+  // Commands on the selected cells (or the caret's cell).
+  function cellsOp(ed, fn) {
+    restore();
+    const cells = ed.selectedCells();
+    if (!cells.length) { flash('Click inside a table cell first.'); return; }
+    return fn(cells);
+  }
+  function cellColour(ed, cells, kind) {
+    const r = cells[0].getBoundingClientRect();
+    colourPalette(r.left, r.bottom + 4, kind, (c) => ed.cellFormat(cells, kind === 'shade' ? { shade: c } : { border: c }).catch((err) => desk.error("Couldn't change the table", err.message)));
   }
   async function footnote(ed) {
     const v = await form('Insert footnote', [{ name: 'text', label: 'Footnote text', type: 'textarea', value: '' }], 'Insert');
@@ -520,6 +663,7 @@ const DocTools = (() => {
     ], 'Insert');
     if (!v) return;
     await ed.insertPageNumbers(v);
+    ed.focusHeaderFooter(v.where);
   }
 
   // ---------------------------------------------------------------- menus for the text editors
@@ -545,7 +689,7 @@ const DocTools = (() => {
         it('Comment…', () => comment(ed()), { ...en, key: 'Ctrl+Alt+M' }),
         it('Bookmark…', () => bookmark(ed()), en),
         SEP,
-        sub('Headers & footers', [it('Header', () => ed().addHeaderFooter('header'), en), it('Footer', () => ed().addHeaderFooter('footer'), en)]),
+        sub('Headers & footers', [it('Header', () => ed().addHeaderFooter('header').then(() => ed().focusHeaderFooter('header')), en), it('Footer', () => ed().addHeaderFooter('footer').then(() => ed().focusHeaderFooter('footer')), en)]),
         it('Page numbers…', () => pageNumbers(ed()), en),
         it('Table of contents', () => { restore(); return ed().insertTableOfContents(); }, en),
         sub('Break', [it('Page break', () => { restore(); return ed().insertPageBreak(); }, { ...en, key: 'Ctrl+Enter' })]),
@@ -559,9 +703,12 @@ const DocTools = (() => {
           it('Add space after paragraph', () => addSpace(ed(), 'after', true), en), it('Remove space after paragraph', () => addSpace(ed(), 'after', false), en), SEP,
           it('Custom spacing…', () => customSpacing(ed()), en)]),
         sub('Table', [
-          it('Insert row above', () => tableOp(ed(), 'rowAbove'), en), it('Insert row below', () => tableOp(ed(), 'rowBelow'), en),
-          it('Insert column left', () => tableOp(ed(), 'colLeft'), en), it('Insert column right', () => tableOp(ed(), 'colRight'), en), SEP,
-          it('Delete row', () => tableOp(ed(), 'deleteRow'), en), it('Delete column', () => tableOp(ed(), 'deleteColumn'), en), it('Delete table', () => tableOp(ed(), 'deleteTable'), en)]),
+          it('Insert Row Above', () => tableOp(ed(), 'rowAbove'), en), it('Insert Row Below', () => tableOp(ed(), 'rowBelow'), en),
+          it('Insert Column Left', () => tableOp(ed(), 'colLeft'), en), it('Insert Column Right', () => tableOp(ed(), 'colRight'), en), SEP,
+          it('Delete Row', () => tableOp(ed(), 'deleteRow'), en), it('Delete Column', () => tableOp(ed(), 'deleteColumn'), en), it('Delete Table', () => tableOp(ed(), 'deleteTable'), en), SEP,
+          it('Merge Cells', () => cellsOp(ed(), (cells) => ed().mergeCells(cells)), en), it('Unmerge Cells', () => cellsOp(ed(), (cells) => ed().unmergeCells(cells)), en),
+          it('Cell Colour…', () => cellsOp(ed(), (cells) => cellColour(ed(), cells, 'shade')), en), it('Borders…', () => cellsOp(ed(), (cells) => tableBorders(ed(), cells)), en), SEP,
+          it('Table Properties…', () => cellsOp(ed(), (cells) => tableProperties(ed(), cells)), en)]),
         it('Page setup…', () => pageSetup(ed()), en),
       );
       m.View.push(it('Show outline', () => toggleOutline(tab), { checked: () => !!tab.outlineEl }), it('Show paragraph marks', () => toggleMarks(tab), { checked: () => tab.body.classList.contains('show-marks') }));
@@ -598,5 +745,5 @@ const DocTools = (() => {
     else if (e.altKey && e.shiftKey && e.code === 'Digit5') { e.preventDefault(); document.execCommand('strikeThrough'); }
   });
 
-  return { docMenus, specialCharacters, changeCase, toggleChecklist, paintFormat, stepFontSize, toggleOutline, toggleMarks, preferences, compareDocuments, tableGrid, restore, insertText, setLineSpacing, customSpacing, pageSetup, footnote, comment, commentsPanel, bookmark, pageNumbers, form, diff };
+  return { tableProperties, tableBorders, docMenus, specialCharacters, changeCase, toggleChecklist, paintFormat, stepFontSize, applyStyle, toggleOutline, toggleMarks, preferences, compareDocuments, tableGrid, restore, insertText, setLineSpacing, customSpacing, pageSetup, footnote, comment, commentsPanel, bookmark, pageNumbers, form, diff };
 })();

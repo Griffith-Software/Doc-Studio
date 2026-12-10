@@ -58,8 +58,10 @@ const Menus = (() => {
     const fromTools = toolbarItems();
     const extras = active ? (active.menuExtras ? await active.menuExtras() : (typeof DocTools !== 'undefined' ? DocTools.docMenus(active) : {})) : {};
     // Toolbar items already offered by an explicit menu item (same label) aren't repeated.
-    const norm = (l) => String(l || '').toLowerCase().replace(/[…().:]/g, '').replace(/\s+/g, ' ').trim();
-    const explicit = new Set(Object.values(extras).flat().filter((x) => x && x.label).map((x) => norm(x.label)));
+    // "Insert table" (a toolbar button) is the menu's "Table…", "Add comment" its "Comment…": the verb is left out.
+    const norm = (l) => String(l || '').toLowerCase().replace(/[…().:]/g, '').replace(/\s+/g, ' ').trim().replace(/^(insert|add) /, '');
+    const labels = (list) => list.flatMap((x) => (!x || !x.label ? [] : [x.label, ...(Array.isArray(x.sub) ? labels(x.sub) : [])]));
+    const explicit = new Set(labels(Object.values(extras).flat()).map(norm));
     for (const k of Object.keys(fromTools)) fromTools[k] = fromTools[k].filter((x) => !explicit.has(norm(x.label)));
     const merge = (name, base) => [...base, ...(extras[name] && extras[name].length ? [...(base.length ? [SEP] : []), ...extras[name]] : []), ...(fromTools[name] && fromTools[name].length ? [...(base.length || (extras[name] || []).length ? [SEP] : []), ...fromTools[name]] : [])];
     const recent = await desk.recent();
@@ -71,11 +73,13 @@ const Menus = (() => {
         item('Markdown', () => newDocument('md'), { key: 'Ctrl+Shift+N' }), SEP,
         item('Document (.docx)', () => newDocument('docx'), { key: 'Ctrl+N' }), item('Spreadsheet (.xlsx)', () => newDocument('xlsx')), item('Presentation (.pptx)', () => newDocument('pptx')), item('PDF', () => newDocument('pdf')), SEP,
         item('OpenDocument text', () => newDocument('odt')), item('OpenDocument spreadsheet', () => newDocument('ods')), item('OpenDocument presentation', () => newDocument('odp')), item('Rich Text', () => newDocument('rtf')), SEP,
-        item('Plain text', () => newDocument('txt')), item('Web page (HTML)', () => newDocument('html')), item('CSV table', () => newDocument('csv')), item('JSON', () => newDocument('json')),
+        item('Plain text', () => newDocument('txt')), item('Web page (HTML)', () => newDocument('html')), item('CSV table', () => newDocument('csv')), item('JSON', () => newDocument('json')), SEP,
+        item('From template…', () => templatePicker()),
       ]),
       item('Open…', () => openDialog(), { key: 'Ctrl+O' }),
       sub('Open recent', recent.length ? recent.map((f) => item(f, () => openPath(f))) : [item('No recent files', null, { enabled: () => false })]),
       item('Make a copy…', () => makeCopy(active), { enabled: () => !!active && !!active.data }),
+      item('Save as template…', () => saveAsTemplate(active), { enabled: () => !!active && active.kind === 'docx' }),
       SEP,
       item('Save', () => save(active, false), { key: 'Ctrl+S', enabled: () => !!active }),
       item('Save as…', () => save(active, true), { key: 'Ctrl+Shift+S', enabled: () => !!active }),
@@ -146,7 +150,7 @@ const Menus = (() => {
     ]) });
 
     menus.push({ name: 'Help', items: [
-      item('Search the menus', () => focusSearch(), { key: 'Alt+/' }),
+      item('Search the Menus', () => focusSearch(), { key: 'Alt+/' }),
       item('Keyboard shortcuts', () => showShortcuts(), { key: 'Ctrl+/' }),
       item('Supported file types', () => showHelp()),
       SEP,
@@ -244,7 +248,7 @@ const Menus = (() => {
       const checked = it.checked ? await it.checked() : false;
       const row = h('div', { class: `menu-item${enabled ? '' : ' disabled'}${it.sub ? ' has-sub' : ''}`, role: 'menuitem' },
         h('span', { class: 'menu-check', text: checked ? '✓' : '' }),
-        h('span', { class: 'menu-label', text: it.label }),
+        h('span', { class: 'menu-label', text: titleCase(it.label) }),
         h('span', { class: 'menu-key', text: it.sub ? '›' : (it.key || '') }));
       row.addEventListener('mousedown', (e) => e.preventDefault());
       if (enabled && it.sub) {
@@ -330,7 +334,71 @@ const Menus = (() => {
     for (const m of await build()) await walk(m.items, [m.name]);
     return out;
   }
-  function focusSearch() { const s = $('#menu-search'); s.focus(); s.select(); }
+  // Everyday words for commands whose names don't say them ("margins" finds Page setup).
+  const KEYWORDS = {
+    'page setup': 'margins margin orientation landscape portrait paper size letter legal a4 columns page colour page color',
+    'page numbers': 'page number numbering numbers footer header',
+    header: 'header top of page', footer: 'footer bottom of page',
+    'line & paragraph spacing': 'line spacing double spacing single spacing paragraph spacing space between lines',
+    'custom spacing': 'line spacing space before space after paragraph spacing',
+    'increase font size': 'font size text size bigger larger', 'decrease font size': 'font size text size smaller',
+    'merge cells': 'merge combine join cells table', 'unmerge cells': 'split cells unmerge table',
+    'cell colour': 'cell color shading fill background table', 'border colour': 'border color lines table',
+    'insert row above': 'add row new row table', 'insert row below': 'add row new row table',
+    'insert column left': 'add column new column table', 'insert column right': 'add column new column table',
+    'delete row': 'remove row table', 'delete column': 'remove column table', 'delete table': 'remove table',
+    'table': 'table grid', print: 'printer print out', 'export as pdf': 'pdf save as pdf',
+    'find and replace': 'replace search find', comment: 'note remark annotate', checklist: 'checkbox tick box to-do',
+    'special characters': 'symbol symbols emoji character', 'page break': 'new page break',
+    'horizontal line': 'divider rule line', 'table of contents': 'toc contents index',
+    footnote: 'note reference citation', preferences: 'settings options smart quotes autocorrect substitutions',
+    'keyboard shortcuts': 'keys hotkeys shortcuts', 'show paragraph marks': 'formatting marks pilcrow hidden characters',
+  };
+  const keywordsOf = (label) => KEYWORDS[String(label || '').toLowerCase().replace(/…$/, '').trim()] || '';
+
+  // Help > Search the Menus (Alt+/): a search box over every command, as in Google Docs.
+  async function focusSearch() {
+    document.querySelectorAll('.cmd-palette-back').forEach((b) => b.remove());
+    const input = h('input', { type: 'search', class: 'cmd-palette-input', placeholder: 'Search the menus (for example: margins, page numbers, merge cells)', 'aria-label': 'Search the menus', autocomplete: 'off', spellcheck: 'false' });
+    const list = h('div', { class: 'cmd-palette-list', role: 'listbox' });
+    const box = h('div', { class: 'dialog cmd-palette', role: 'dialog', 'aria-label': 'Search the Menus' }, h('h3', { text: 'Search the Menus' }), input, list);
+    const back = h('div', { class: 'backdrop cmd-palette-back' }, box);
+    const close = () => back.remove();
+    const items = await allItems();
+    let shown = [];
+    const fill = () => {
+      const q = input.value.trim().toLowerCase();
+      const words = q.split(/\s+/).filter(Boolean);
+      shown = items.map((it) => {
+        const label = it.label.toLowerCase();
+        const text = `${it.path.join(' ')} ${keywordsOf(it.label)}`.toLowerCase();
+        if (words.length && !words.every((w) => text.includes(w))) return null;
+        return { it, score: !q ? it.path.length : label.startsWith(q) ? 0 : label.includes(q) ? 1 : 2 };
+      }).filter(Boolean).sort((a, b) => a.score - b.score).slice(0, 40);
+      list.replaceChildren(...(shown.length ? shown.map((x, i) => {
+        const row = h('div', { class: `menu-item${i === 0 ? ' hot' : ''}`, role: 'option' }, h('span', { class: 'menu-label', text: titleCase(x.it.label) }), h('span', { class: 'menu-path', text: x.it.path.slice(0, -1).map(titleCase).join(' › ') }), h('span', { class: 'menu-key', text: x.it.key || '' }));
+        row.addEventListener('mousedown', (e) => { e.preventDefault(); close(); runItem(x.it); });
+        row.addEventListener('mousemove', () => { list.querySelectorAll('.hot').forEach((r) => r.classList.remove('hot')); row.classList.add('hot'); });
+        return row;
+      }) : [h('div', { class: 'menu-empty', text: 'No matching commands' })]));
+    };
+    input.addEventListener('input', fill);
+    input.addEventListener('keydown', (e) => {
+      const rows = [...list.querySelectorAll('.menu-item')];
+      const hot = list.querySelector('.hot');
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {
+        e.preventDefault();
+        const n = rows[(rows.indexOf(hot) + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
+        hot?.classList.remove('hot'); n.classList.add('hot'); n.scrollIntoView({ block: 'nearest' });
+      }
+      if (e.key === 'Enter' && hot) { e.preventDefault(); hot.dispatchEvent(new MouseEvent('mousedown')); }
+    });
+    back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+    document.body.append(back);
+    fill();
+    input.focus();
+  }
   async function search(q) {
     const res = $('#menu-results');
     q = q.trim().toLowerCase();
@@ -338,7 +406,7 @@ const Menus = (() => {
     const words = q.split(/\s+/);
     const docs = typeof Shell !== 'undefined' ? await Shell.searchDocs(q) : [];
     const hits = (await allItems()).map((it) => {
-      const text = it.path.join(' ').toLowerCase();
+      const text = `${it.path.join(' ')} ${keywordsOf(it.label)}`.toLowerCase();
       const label = it.label.toLowerCase();
       if (!words.every((w) => text.includes(w))) return null;
       return { it, score: (label.startsWith(q) ? 0 : label.includes(q) ? 1 : 2) + it.path.length * 0.01 };
@@ -356,7 +424,7 @@ const Menus = (() => {
     if (hits.length) {
       rows.push(h('div', { class: 'menu-head', text: 'Commands' }));
       for (const x of hits) {
-        const row = h('div', { class: 'menu-item' }, h('span', { class: 'menu-label', text: x.it.label }), h('span', { class: 'menu-path', text: x.it.path.slice(0, -1).join(' › ') }), h('span', { class: 'menu-key', text: x.it.key || '' }));
+        const row = h('div', { class: 'menu-item' }, h('span', { class: 'menu-label', text: titleCase(x.it.label) }), h('span', { class: 'menu-path', text: x.it.path.slice(0, -1).map(titleCase).join(' › ') }), h('span', { class: 'menu-key', text: x.it.key || '' }));
         row.addEventListener('mousedown', pick(() => runItem(x.it)));
         rows.push(row);
       }

@@ -207,13 +207,13 @@
   // ---------------------------------------------------------------- headers, footers and page numbers
 
   // Make sure every section has a default header/footer of `kind`; returns the documents to write into.
-  async function ensureHeaderFooter(ctx, kind) {
+  async function ensureHeaderFooter(ctx, kind, type = 'default') {
     const tag = kind === 'header' ? 'hdr' : 'ftr';
     const refName = `${kind}Reference`;
     const targets = [];
     let created = null;
     for (const sp of ctx.sectPrs()) {
-      const ref = ctx.kids(sp).find((c) => ctx.isW(c, refName) && (c.getAttributeNS(W, 'type') || 'default') === 'default');
+      const ref = ctx.kids(sp).find((c) => ctx.isW(c, refName) && (c.getAttributeNS(W, 'type') || 'default') === type);
       if (ref) {
         const target = ctx.relById(ref.getAttributeNS(R, 'id'));
         const d = target && await ctx.partDoc(target);
@@ -227,7 +227,7 @@
         if (!ctx.styleSet.has(kind === 'header' ? 'Header' : 'Footer')) for (const ps of created.doc.getElementsByTagNameNS(W, 'pStyle')) ps.parentNode.removeChild(ps);
         targets.push(created.doc);
       }
-      const el = ctx.wEl(ctx.doc, refName, { type: 'default' });
+      const el = ctx.wEl(ctx.doc, refName, { type });
       el.setAttributeNS(R, 'r:id', created.rid);
       // References come first in sectPr, headers before footers.
       const refs = ctx.kids(sp).filter((c) => ctx.isW(c, 'headerReference') || ctx.isW(c, 'footerReference'));
@@ -249,6 +249,37 @@
       hfContext(ctx);
       ctx.styleSet = await styleIds(ctx);
       await ensureHeaderFooter(ctx, kind);
+    }, null, { anyPart: true });
+  };
+  // Put the caret in the (first page's) header or footer, as Word does after Insert > Header.
+  E.focusHeaderFooter = function (kind) {
+    const area = this.stage.querySelector(`section.docx > ${kind === 'header' ? 'header' : 'footer'}`);
+    const p = area && [...area.querySelectorAll('p')].pop();
+    if (!p) return false;
+    area.focus({ preventScroll: true });
+    const r = document.createRange();
+    r.selectNodeContents(p); r.collapse(false);
+    getSelection().removeAllRanges(); getSelection().addRange(r);
+    area.scrollIntoView({ block: 'nearest' });
+    return true;
+  };
+  // "Different first page" (w:titlePg): the first page gets its own, empty, header and footer.
+  E.differentFirstPage = function () {
+    const sp = [...this.doc.getElementsByTagNameNS(W, 'sectPr')].pop();
+    const t = sp && DocxEditor.child(sp, 'titlePg');
+    return !!t && !/^(0|false|off)$/.test(t.getAttributeNS(W, 'val') || '');
+  };
+  E.setDifferentFirstPage = function (on) {
+    return this.structural(async (ctx) => {
+      hfContext(ctx);
+      ctx.styleSet = await styleIds(ctx);
+      for (const sp of ctx.sectPrs()) {
+        for (const t of ctx.kids(sp).filter((c) => ctx.isW(c, 'titlePg'))) sp.removeChild(t);
+        if (!on) continue;
+        const after = ctx.kids(sp).find((c) => ['textDirection', 'bidi', 'rtlGutter', 'docGrid', 'printerSettings', 'sectPrChange'].includes(c.localName));
+        sp.insertBefore(ctx.wEl(ctx.doc, 'titlePg'), after || null);
+      }
+      if (on) { await ensureHeaderFooter(ctx, 'header', 'first'); await ensureHeaderFooter(ctx, 'footer', 'first'); }
     }, null, { anyPart: true });
   };
 
@@ -337,7 +368,7 @@
       const cur = p.dataset.ddSpacing ? JSON.parse(p.dataset.ddSpacing) : {};
       const next = { ...cur, ...spacing };
       p.dataset.ddSpacing = JSON.stringify(next);
-      if (next.line != null) p.style.lineHeight = String(1.15 * next.line);
+      if (next.line != null) p.style.lineHeight = String(DocxEditor.fontFactor(getComputedStyle(p).fontFamily) * next.line);
       if (next.before != null) p.style.marginTop = `${next.before / 15}px`;
       if (next.after != null) p.style.marginBottom = `${next.after / 15}px`;
     }
@@ -348,7 +379,7 @@
     if (p.dataset.ddSpacing) return JSON.parse(p.dataset.ddSpacing);
     const cs = getComputedStyle(p);
     const lh = parseFloat(cs.lineHeight), fs = parseFloat(cs.fontSize);
-    return { line: lh && fs ? Math.round(lh / fs / 1.15 * 100) / 100 : 1, before: Math.round(parseFloat(cs.marginTop) * 15), after: Math.round(parseFloat(cs.marginBottom) * 15) };
+    return { line: lh && fs ? Math.round(lh / fs / DocxEditor.fontFactor(cs.fontFamily) * 100) / 100 : 1, before: Math.round(parseFloat(cs.marginTop) * 15), after: Math.round(parseFloat(cs.marginBottom) * 15) };
   };
 
   // ---------------------------------------------------------------- page setup
@@ -534,32 +565,49 @@
 
   // ---------------------------------------------------------------- pictures: size, alt text, crop
 
-  // The picture (wp:inline / wp:anchor) the user selected, identified by its docPr id.
-  E.imageInfo = function (img) {
-    const span = img.closest('[data-dd-r]');
-    const run = span && this.runAt(+span.dataset.ddR);
-    const drawing = run && run.node.getElementsByTagNameNS(W, 'drawing')[0];
-    const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
-    const holder = drawing && (drawing.getElementsByTagNameNS(WP, 'inline')[0] || drawing.getElementsByTagNameNS(WP, 'anchor')[0]);
+  // The picture or shape (wp:inline / wp:anchor) the user selected, identified by its docPr id: its size, alt text,
+  // crop, and how it sits with the text (wrap: inline, square, topAndBottom, front, behind; pos: from the page's
+  // top-left corner in EMU, for one that floats).
+  const WPNS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+  const ANS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+  E.imageInfo = function (el) {
+    let holder = null;
+    const shapeId = el.closest && el.closest('.dd-shape') ? el.closest('.dd-shape').dataset.ddShape : (el.dataset && (el.dataset.ddPic || el.dataset.ddShape));
+    if (shapeId) holder = [...this.doc.getElementsByTagNameNS(WPNS, 'docPr')].find((x) => x.getAttribute('id') === shapeId)?.parentNode || null;
+    if (!holder) {
+      const span = el.closest('[data-dd-r]');
+      const run = span && this.runAt(+span.dataset.ddR);
+      const drawing = run && run.node.getElementsByTagNameNS(W, 'drawing')[0];
+      holder = drawing && (drawing.getElementsByTagNameNS(WPNS, 'inline')[0] || drawing.getElementsByTagNameNS(WPNS, 'anchor')[0]);
+    }
     if (!holder) return null;
-    const ext = holder.getElementsByTagNameNS(WP, 'extent')[0];
-    const docPr = holder.getElementsByTagNameNS(WP, 'docPr')[0];
-    const src = holder.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'srcRect')[0];
+    const ext = holder.getElementsByTagNameNS(WPNS, 'extent')[0];
+    const docPr = holder.getElementsByTagNameNS(WPNS, 'docPr')[0];
+    const src = holder.getElementsByTagNameNS(ANS, 'srcRect')[0];
     const pct = (a) => (src && src.getAttribute(a) ? +src.getAttribute(a) / 1000 : 0);
-    return { id: docPr && docPr.getAttribute('id'), cx: +ext.getAttribute('cx'), cy: +ext.getAttribute('cy'), alt: docPr ? docPr.getAttribute('descr') || '' : '', crop: { l: pct('l'), t: pct('t'), r: pct('r'), b: pct('b') }, anchor: holder.localName === 'anchor' };
+    const anchor = holder.localName === 'anchor';
+    const has = (n) => !!holder.getElementsByTagNameNS(WPNS, n)[0];
+    const wrap = !anchor ? 'inline' : has('wrapTopAndBottom') ? 'topAndBottom' : has('wrapSquare') || has('wrapTight') || has('wrapThrough') ? 'square' : /^(1|true)$/.test(holder.getAttribute('behindDoc') || '') ? 'behind' : 'front';
+    const off = (n) => { const e = holder.getElementsByTagNameNS(WPNS, n)[0]; const o = e && e.getElementsByTagNameNS(WPNS, 'posOffset')[0]; return { rel: e ? e.getAttribute('relativeFrom') : null, off: o ? +o.textContent : 0 }; };
+    return {
+      id: docPr && docPr.getAttribute('id'), cx: +ext.getAttribute('cx'), cy: +ext.getAttribute('cy'), alt: docPr ? docPr.getAttribute('descr') || '' : '',
+      crop: { l: pct('l'), t: pct('t'), r: pct('r'), b: pct('b') }, anchor, wrap, h: off('positionH'), v: off('positionV'),
+      shape: !holder.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/picture', 'pic')[0],
+    };
   };
-  // o: { id, cx, cy (EMU), alt, crop: { l, t, r, b } (percent) }
+  // o: { id, cx, cy (EMU), alt, crop: { l, t, r, b } (percent), wrap, pos: { x, y } (EMU from the page's corner) }
   E.setImage = function (o) {
-    const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
-    const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
     return this.structural((ctx) => {
-      const docPr = [...ctx.doc.getElementsByTagNameNS(WP, 'docPr')].find((x) => x.getAttribute('id') === String(o.id));
+      const docPr = [...ctx.doc.getElementsByTagNameNS(WPNS, 'docPr')].find((x) => x.getAttribute('id') === String(o.id));
       if (!docPr) throw new Error('The picture was not found.');
-      const holder = docPr.parentNode;
+      let holder = docPr.parentNode;
+      const d = holder.ownerDocument;
+      const wp = (name, attrs, text) => { const e = d.createElementNS(WPNS, `wp:${name}`); for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v)); if (text != null) e.textContent = String(text); return e; };
+      const kid = (n) => [...holder.childNodes].find((c) => c.nodeType === 1 && c.namespaceURI === WPNS && c.localName === n) || null;
       if (o.cx && o.cy) {
-        const ext = holder.getElementsByTagNameNS(WP, 'extent')[0];
+        const ext = kid('extent');
         ext.setAttribute('cx', Math.round(o.cx)); ext.setAttribute('cy', Math.round(o.cy));
-        for (const e of holder.getElementsByTagNameNS(A, 'ext')) if (e.parentNode.localName === 'xfrm') { e.setAttribute('cx', Math.round(o.cx)); e.setAttribute('cy', Math.round(o.cy)); }
+        for (const e of holder.getElementsByTagNameNS(ANS, 'ext')) if (e.parentNode.localName === 'xfrm') { e.setAttribute('cx', Math.round(o.cx)); e.setAttribute('cy', Math.round(o.cy)); }
       }
       if (o.alt != null) { if (o.alt) docPr.setAttribute('descr', o.alt); else docPr.removeAttribute('descr'); }
       if (o.crop) {
@@ -568,14 +616,70 @@
           for (const s0 of [...blipFill.children].filter((x) => x.localName === 'srcRect')) s0.remove();
           const c = o.crop;
           if (c.l || c.t || c.r || c.b) {
-            const s0 = blipFill.ownerDocument.createElementNS(A, 'a:srcRect');
+            const s0 = blipFill.ownerDocument.createElementNS(ANS, 'a:srcRect');
             for (const k of ['l', 't', 'r', 'b']) if (c[k]) s0.setAttribute(k, Math.round(c[k] * 1000));
             const blip = [...blipFill.children].find((x) => x.localName === 'blip');
             blip.after(s0);
           }
         }
       }
+      // In line with the text, or floating (wp:anchor) with a wrap and a place on the page.
+      if (o.wrap === 'inline' && holder.localName === 'anchor') {
+        const inline = wp('inline', { distT: 0, distB: 0, distL: 0, distR: 0 });
+        for (const n of ['extent', 'effectExtent', 'docPr', 'cNvGraphicFramePr']) if (kid(n)) inline.append(kid(n));
+        inline.append(...[...holder.childNodes].filter((c) => c.nodeType === 1 && c.localName === 'graphic'));
+        holder.replaceWith(inline);
+        holder = inline;
+      } else if (o.wrap && o.wrap !== 'inline') {
+        if (holder.localName === 'inline') {
+          const anchor = wp('anchor', { distT: 0, distB: 0, distL: 114300, distR: 114300, simplePos: 0, relativeHeight: 251659264 + Math.floor(Math.random() * 100000), behindDoc: 0, locked: 0, layoutInCell: 1, allowOverlap: 1 });
+          anchor.append(wp('simplePos', { x: 0, y: 0 }));
+          const ph = wp('positionH', { relativeFrom: 'column' }); ph.append(wp('posOffset', null, 0));
+          const pv = wp('positionV', { relativeFrom: 'paragraph' }); pv.append(wp('posOffset', null, 0));
+          anchor.append(ph, pv, kid('extent'), kid('effectExtent') || wp('effectExtent', { l: 0, t: 0, r: 0, b: 0 }), wp('wrapNone'));
+          for (const n of ['docPr', 'cNvGraphicFramePr']) if (kid(n)) anchor.append(kid(n));
+          anchor.append(...[...holder.childNodes].filter((c) => c.nodeType === 1 && c.localName === 'graphic'));
+          holder.replaceWith(anchor);
+          holder = anchor;
+        }
+        const wrapEls = [...holder.childNodes].filter((c) => c.nodeType === 1 && /^wrap/.test(c.localName));
+        const el = o.wrap === 'square' ? wp('wrapSquare', { wrapText: 'bothSides' }) : o.wrap === 'topAndBottom' ? wp('wrapTopAndBottom') : wp('wrapNone');
+        if (wrapEls[0]) wrapEls[0].replaceWith(el); else holder.insertBefore(el, kid('docPr'));
+        wrapEls.slice(1).forEach((x) => x.remove());
+        holder.setAttribute('behindDoc', o.wrap === 'behind' ? '1' : '0');
+      }
+      if (o.pos && holder.localName === 'anchor') {
+        for (const [name, v] of [['positionH', o.pos.x], ['positionV', o.pos.y]]) {
+          const e = wp(name, { relativeFrom: 'page' });
+          e.append(wp('posOffset', null, Math.round(v)));
+          const old = kid(name);
+          if (old) old.replaceWith(e); else holder.insertBefore(e, kid('extent'));
+        }
+      }
     }, null, { anyPart: true });
+  };
+
+  // ---------------------------------------------------------------- shapes and text boxes (DrawingML, as Word 2010+)
+
+  // o: { geom: 'rect'|'roundRect'|'ellipse'|'line'|'rightArrow'|'triangle'|'star5', textBox, w, h (EMU), fill '#rrggbb'|null,
+  //      line '#rrggbb'|null, lineW (EMU), text, wrap: 'inline'|'front'|'behind'|'square' }
+  E.insertShape = function (o) {
+    const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+    const id = 3000 + Math.floor(Math.random() * 1e6);
+    const isLine = o.geom === 'line';
+    const fill = isLine || !o.fill ? '<a:noFill/>' : `<a:solidFill><a:srgbClr val="${o.fill.replace('#', '').toUpperCase()}"/></a:solidFill>`;
+    const ln = o.line ? `<a:ln w="${Math.round(o.lineW || 12700)}"><a:solidFill><a:srgbClr val="${o.line.replace('#', '').toUpperCase()}"/></a:solidFill>${o.geom === 'line' && o.arrow ? '<a:tailEnd type="triangle"/>' : ''}</a:ln>` : '<a:ln><a:noFill/></a:ln>';
+    const paras = String(o.text || '').split('\n');
+    const txbx = !isLine && (o.textBox || o.text) ? `<wps:txbx><w:txbxContent>${paras.map((t) => `<w:p><w:pPr><w:jc w:val="${o.textBox ? 'left' : 'center'}"/></w:pPr><w:r><w:t xml:space="preserve">${esc(t)}</w:t></w:r></w:p>`).join('')}</w:txbxContent></wps:txbx>` : '';
+    const graphic = `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr${o.textBox ? ' txBox="1"' : ''}/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${Math.round(o.w)}" cy="${Math.round(o.h)}"/></a:xfrm><a:prstGeom prst="${isLine ? 'line' : o.geom}"><a:avLst/></a:prstGeom>${fill}${ln}</wps:spPr>${txbx}<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="${o.textBox ? 't' : 'ctr'}" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic>`;
+    const common = `<wp:extent cx="${Math.round(o.w)}" cy="${Math.round(o.h)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>`;
+    const props = `<wp:docPr id="${id}" name="${o.textBox ? 'Text Box' : 'Shape'} ${id}"/><wp:cNvGraphicFramePr/>`;
+    const wrap = o.wrap || 'inline';
+    const holder = wrap === 'inline'
+      ? `<wp:inline distT="0" distB="0" distL="0" distR="0">${common}${props}${graphic}</wp:inline>`
+      : `<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="${251659264 + (id % 100000)}" behindDoc="${wrap === 'behind' ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>${common}${wrap === 'square' ? '<wp:wrapSquare wrapText="bothSides"/>' : '<wp:wrapNone/>'}${props}${graphic}</wp:anchor>`;
+    const xml = `<w:r ${NSDECL} xmlns:wp="${WPNS}"><w:drawing>${holder}</w:drawing></w:r>`;
+    return this.atCaret((ctx, d) => [imp(d, xml)], { bodyOnly: true });
   };
 
   // ---------------------------------------------------------------- section breaks

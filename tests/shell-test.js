@@ -61,7 +61,7 @@ app.whenReady().then(async () => {
     await run(`Menus.show(0)`);
     await wait(300);
     const fileItems = await run(`[...document.querySelectorAll('.menu-panel .menu-label')].map(x => x.textContent)`);
-    check('File menu lists convert, versions, details', ['Download / convert to', 'Convert to…', 'Version history…', 'Details', 'Make a copy…'].every((x) => fileItems.includes(x)), fileItems);
+    check('File menu lists convert, versions, details', ['Download / Convert To', 'Convert To…', 'Version History…', 'Details', 'Make a Copy…'].every((x) => fileItems.includes(x)), fileItems);
     await shot('menu-file.png');
     await run(`Menus.close()`);
     const insertItems = await run(`Menus.build().then(ms => ms.find(m => m.name === 'Insert').items.filter(i => !i.sep).map(i => i.label))`);

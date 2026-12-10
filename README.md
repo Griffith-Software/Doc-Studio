@@ -56,6 +56,11 @@ A silent uninstall keeps your Doc Studio data. Add `--delete-app-data` to delete
   pages or grid and lets you change them, so what you type is laid out as it will print. Spreadsheets and CSV files
   work like a spreadsheet program (select rows and columns, type, formulas); CSV files also have a Text mode for the
   raw lines.
+- **Word documents edit like Word:** tables (Tab between cells, merge cells, cell colours, drag borders to resize,
+  right-click for rows and columns, Table Properties for row height, column width and cell margins, dashed, dotted
+  and double borders), shapes and text boxes, pictures that wrap or float in front of or behind the text, lists that
+  end with Enter or Backspace, headers and footers with page numbers, print preview, templates, and pasting tables
+  and pictures. Help > Search the Menus finds any command by name or everyday word.
 - **Creates** new Markdown, documents, spreadsheets, presentations, PDFs and more, from Home or the + tab.
 - **Tools:** Convert, OCR (scan to text, using the text recognition built into Windows), Compare, Merge into one PDF,
   Split a PDF, Compress, Scan (from a scanner connected to your PC), and Phone (send photos and files between your
@@ -89,7 +94,7 @@ the internet when you ask it to:
   Coffee, only if you choose it. Doc Studio itself sends nothing. Buy Me a Coffee handles support payments, under its
   own privacy policy, only if you choose to support. Doc Studio stores nothing about who supported it.
 
-Your settings, version history, backups and unsaved-work copies stay in `%APPDATA%\Doc Studio`. The full privacy
+Your settings, version history, backups, unsaved-work copies and templates stay in `%APPDATA%\Doc Studio`. The full privacy
 policy is on the [Doc Studio page](https://griffith.software/DocStudio.html).
 
 ## Support

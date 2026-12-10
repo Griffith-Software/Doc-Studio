@@ -17,12 +17,18 @@ const Viewers = {
   async docx(tab, data, box) {
     const pages = h('div', { class: 'docx-view' });
     box.append(pages);
-    await docx.renderAsync(data, pages, null, {
+    // Shapes and text boxes are drawn by DocxFloating, so their older copies are left out.
+    const prep = typeof DocxFloating !== 'undefined' ? await DocxFloating.viewCopy(data) : { bytes: data };
+    const options = {
       className: 'docx', inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true,
       renderHeaders: true, renderFooters: true, renderFootnotes: true, renderEndnotes: true,
       renderChanges: true, renderComments: true, useBase64URL: true, experimental: true,
-    });
+    };
+    await docx.renderAsync(prep.bytes, pages, null, options);
+    // Each page's header, footer and page number as in Word (also after each page split, in paginate).
+    if (typeof DocxFloating !== 'undefined') await DocxFloating.headerSheet(pages, prep, options);
     pages.querySelectorAll('a[href]').forEach(linkOut);
+    if (typeof DocxEditor !== 'undefined') { pages._ddInfo = await DocxEditor.layoutInfo(data); pages.dataset.ddContextual = pages._ddInfo.contextual; }
     // The same text styling as Edit (DocxEditor), so lines and page breaks match between View and Edit.
     if (typeof DocxEditor !== 'undefined') DocxEditor.inheritRunStyles(pages);
     // docx-preview can list a note twice; keep the first copy.
@@ -30,7 +36,7 @@ const Viewers = {
       const seen = new Set();
       for (const li of [...ol.children]) { if (li.tagName !== 'LI') continue; if (seen.has(li.innerHTML)) li.remove(); else seen.add(li.innerHTML); }
     }
-    if (pages.isConnected) paginate(pages);
+    if (pages.isConnected) { void pages.offsetHeight; if (document.fonts) await document.fonts.ready; paginate(pages); }
     return `${pages.querySelectorAll('section.docx').length} page(s)`;
   },
 
@@ -225,7 +231,8 @@ const Viewers = {
 };
 
 // docx-preview only starts a new page at explicit breaks; move content that overflows a page onto a new page
-// (whole paragraphs/tables), repeating the header and footer, so View shows real pages.
+// (whole paragraphs; tables are split between rows, as Word does, repeating their heading rows), with the header
+// and footer, so View shows real pages.
 function paginate(root) {
   for (let guard = 0; guard < 2000; guard++) {
     let split = false;
@@ -235,11 +242,20 @@ function paginate(root) {
       const pageH = parseFloat(getComputedStyle(sec).minHeight);
       if (!art || !pageH || sec.offsetHeight <= pageH + 2) continue;
       const footer = sec.querySelector(':scope > footer');
-      const limit = pageH - parseFloat(getComputedStyle(sec).paddingBottom) - (footer ? footer.offsetHeight + 8 : 0);
+      // The footer sits in the bottom margin (docx-preview pulls it up into it); only a footer taller than that
+      // space takes room from the text, as in Word.
+      const intrudes = footer ? Math.max(0, footer.offsetHeight + parseFloat(getComputedStyle(footer).marginBottom || 0)) : 0;
+      const limit = pageH - parseFloat(getComputedStyle(sec).paddingBottom) - intrudes;
       const blocks = [...art.children];
       let cut = blocks.findIndex((b) => b.offsetTop + b.offsetHeight > limit);
-      if (cut === 0) cut = 1;
+      if (cut >= 0 && blocks[cut].tagName === 'TABLE' && splitTable(blocks[cut], limit, cut === 0)) blocks.splice(cut + 1, 0, blocks[cut].nextElementSibling);
+      if (cut >= 0 && blocks[cut].tagName === 'TABLE' && blocks[cut + 1] && blocks[cut + 1].dataset.ddSplit) cut++;
+      else if (cut === 0) cut = 1;
       if (cut < 0 || cut >= blocks.length) continue;
+      // Only empty lines left over at the end of a page that ends in a page or section break: they stay in the
+      // bottom margin rather than make a blank page.
+      const blank = (b) => b.tagName === 'P' && !b.dataset.ddSect && !b.textContent.replace(/[\s\u200b]/g, '') && !b.querySelector('img, svg, canvas, table');
+      if (cut > 0 && blocks.slice(cut).every(blank)) { for (const b of blocks.slice(cut)) b.style.display = 'none'; continue; }
       const next = sec.cloneNode(false);
       const header = sec.querySelector(':scope > header');
       if (header) next.append(header.cloneNode(true));
@@ -253,6 +269,39 @@ function paginate(root) {
     }
     if (!split) break;
   }
+  if (typeof DocxFloating !== 'undefined' && (root._ddHF || root._ddTabs)) DocxFloating.pageHeaders(root);
+}
+
+// Splits a table that runs past `limit` between rows: the rows that don't fit go into a copy of the table placed
+// right after it (marked data-dd-split), led by the table's heading rows (Word's "repeat as header row"). A row
+// is never split, nor are rows joined by a cell merged down across them. Returns true when the table was split.
+function splitTable(table, limit, mustSplit) {
+  const rows = [...table.querySelectorAll(':scope > tr, :scope > tbody > tr, :scope > thead > tr')];
+  let head = 0;
+  while (head < rows.length && rows[head].dataset.ddHead) head++;
+  if (rows.length - head < 2) return false;
+  const top = table.getBoundingClientRect().top;
+  let k = rows.findIndex((r) => table.offsetTop + r.getBoundingClientRect().bottom - top > limit);
+  if (k < 0) return false;
+  // Not inside rows held together by a merged cell.
+  const spans = (i) => rows.slice(0, i).some((r, j) => [...r.cells].some((c) => c.rowSpan > 1 && j + c.rowSpan > i));
+  while (k > head && spans(k)) k--;
+  if (k <= head) {
+    if (!mustSplit) return false;
+    k = head + 1;
+    while (k < rows.length && spans(k)) k++;
+    if (k >= rows.length) return false;
+  }
+  const copy = table.cloneNode(false);
+  delete copy.dataset.ddSect;
+  copy.dataset.ddSplit = '1';
+  for (const c of table.querySelectorAll(':scope > colgroup')) copy.append(c.cloneNode(true));
+  const body = rows[k].parentElement !== table ? rows[k].parentElement.cloneNode(false) : copy;
+  if (body !== copy) copy.append(body);
+  for (const r of rows.slice(0, head)) body.append(r.cloneNode(true));
+  for (const r of rows.slice(k)) body.append(r);
+  table.after(copy);
+  return true;
 }
 
 function media(tag, tab, data, box) {

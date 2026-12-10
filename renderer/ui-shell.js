@@ -440,7 +440,7 @@ const Shell = (() => {
     const root = $('#welcome');
     const card = (label, ext, sub) => h('button', { class: 'new-card', type: 'button', onclick: () => newDocument(ext) }, h('span', { class: `new-icon k-${FORMATS.kindOf(`x.${ext}`)}`, text: ext.toUpperCase() }), h('b', { text: label }), h('small', { text: sub }));
     const more = h('button', { class: 'new-card more', type: 'button', 'data-menu-anchor': '' }, h('span', { class: 'new-icon', text: '+' }), h('b', { text: 'More types' }), h('small', { text: 'ODF, RTF, text, HTML, CSV, JSON' }));
-    more.addEventListener('click', () => Menus.popup(more, newItems().slice(5)));
+    more.addEventListener('click', () => Menus.popup(more, [...newItems().slice(5), { sep: true }, { label: 'From Template…', run: () => templatePicker() }]));
     const recent = await desk.recent();
     if (seq !== homeSeq) return;
     const list = (files, empty) => (files.length ? h('div', { class: 'file-list' }, ...files.slice(0, 8).map((f) => fileRow({ path: f, name: fileName(f) }, true))) : h('p', { class: 'muted empty', text: empty }));

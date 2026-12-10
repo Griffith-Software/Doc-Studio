@@ -390,6 +390,49 @@ ipcMain.handle('ui:find', (_e, text, opts) => {
 });
 ipcMain.handle('ui:stopFind', (_e) => W(_e).webContents.stopFindInPage('keepSelection'));
 
+// Templates: Word files kept in <userData>/templates (Save as Template copies a document there; New From Template
+// starts an untitled copy). A template can also be picked from anywhere (.dotx or .docx).
+const templateDir = () => path.join(app.getPath('userData'), 'templates');
+ipcMain.handle('templates:list', async () => {
+  const dir = templateDir();
+  let names = [];
+  try { names = await fs.promises.readdir(dir); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    if (!/\.(docx|dotx)$/i.test(n)) continue;
+    const st = await fs.promises.stat(path.join(dir, n)).catch(() => null);
+    if (st) out.push({ name: n.replace(/\.(docx|dotx)$/i, ''), path: path.join(dir, n), modified: st.mtimeMs });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+});
+ipcMain.handle('templates:read', async (_e, file) => {
+  // Only a template in the templates folder, or one the person just picked in the open box.
+  const inDir = path.resolve(file).toLowerCase().startsWith(path.resolve(templateDir()).toLowerCase() + path.sep);
+  if (!inDir && file !== pickedTemplate) throw new Error('That template is not in the templates folder.');
+  return fs.promises.readFile(file);
+});
+let pickedTemplate = null;
+ipcMain.handle('templates:pick', async (_e) => {
+  const r = await dialog.showOpenDialog(W(_e), { title: 'Choose a Template', filters: [{ name: 'Word templates and documents', extensions: ['dotx', 'docx'] }], properties: ['openFile'] });
+  pickedTemplate = r.canceled ? null : r.filePaths[0];
+  return pickedTemplate;
+});
+ipcMain.handle('templates:save', async (_e, name, bytes) => {
+  const clean = String(name || 'Template').replace(/[<>:"/\\|?*\x00-\x1f]/g, '').trim().slice(0, 80) || 'Template';
+  await fs.promises.mkdir(templateDir(), { recursive: true });
+  const file = path.join(templateDir(), `${clean}.docx`);
+  await fs.promises.writeFile(file, Buffer.from(bytes));
+  return file;
+});
+ipcMain.handle('templates:remove', async (_e, file) => {
+  if (!path.resolve(file).toLowerCase().startsWith(path.resolve(templateDir()).toLowerCase() + path.sep)) return false;
+  await fs.promises.rm(file, { force: true });
+  return true;
+});
+ipcMain.handle('templates:folder', async () => { await fs.promises.mkdir(templateDir(), { recursive: true }); return shell.openPath(templateDir()); });
+
+// Print preview: the pages as they will print (the same as Export as PDF).
+ipcMain.handle('ui:printPreview', (_e) => W(_e).webContents.printToPDF({ printBackground: true, margins: { marginType: 'default' } }));
 ipcMain.handle('ui:exportPdf', async (_e, defaultPath) => {
   const target = await dialog.showSaveDialog(W(_e), { defaultPath, filters: [{ name: 'PDF', extensions: ['pdf'] }] });
   if (target.canceled) return null;
@@ -404,8 +447,101 @@ ipcMain.handle('ui:print', async (_e) => {
   const printers = await Promise.race([W(_e).webContents.getPrintersAsync().catch(() => null), new Promise((r) => setTimeout(() => r('timeout'), 6000))]);
   if (printers === 'timeout' || printers === null) return { ok: false, reason: 'no-response' };
   if (!printers.length) return { ok: false, reason: 'no-printers' };
-  return new Promise((resolve) => W(_e).webContents.print({ printBackground: true }, (ok, reason) => resolve({ ok, reason })));
+  // The paper size is always given: some printer drivers (such as Windows' IPP class driver for network printers)
+  // report no page size, and without one the print dialog never opens.
+  return new Promise((resolve) => W(_e).webContents.print({ printBackground: true, pageSize: defaultPaper() }, (ok, reason) => resolve({ ok, reason })));
 });
+// The fonts installed on this PC (for the font list), asked of Windows once.
+let fontList = null;
+ipcMain.handle('fonts:list', () => {
+  if (!fontList) {
+    const { execFile } = require('child_process');
+    fontList = new Promise((resolve) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Add-Type -AssemblyName System.Drawing; (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }'], { windowsHide: true, encoding: 'utf8', timeout: 20000 }, (err, stdout) => resolve(err ? [] : [...new Set(stdout.split(/\r?\n/).map((x) => x.trim()).filter(Boolean))])));
+  }
+  return fontList;
+});
+// Line metrics of the fonts Office downloads on demand ("cloud" fonts such as Aptos), read from Office's own font
+// cache when it is on this PC, so a document's lines keep their height when a stand-in font draws them. Only the
+// numbers are read; the fonts themselves are never used.
+let cloudMetrics = null;
+// Advance widths of WIDTH_SAMPLE's characters added up (font units), from the Unicode cmap (format 4) and hmtx.
+function sampleWidth(b, tables) {
+  const { cmap, hmtx, hhea } = tables;
+  if (cmap == null || hmtx == null || hhea == null) return 0;
+  let sub = -1;
+  for (let i = 0, n = b.readUInt16BE(cmap + 2); i < n; i++) {
+    const r = cmap + 4 + i * 8;
+    if (b.readUInt16BE(r) === 3 && b.readUInt16BE(r + 2) === 1 && b.readUInt16BE(cmap + b.readUInt32BE(r + 4)) === 4) { sub = cmap + b.readUInt32BE(r + 4); break; }
+  }
+  if (sub < 0) return 0;
+  const segs = b.readUInt16BE(sub + 6) / 2;
+  const ends = sub + 14, starts = ends + segs * 2 + 2, deltas = starts + segs * 2, ranges = deltas + segs * 2;
+  const glyph = (c) => {
+    for (let i = 0; i < segs; i++) {
+      if (b.readUInt16BE(ends + i * 2) < c) continue;
+      const start = b.readUInt16BE(starts + i * 2);
+      if (start > c) return 0;
+      const delta = b.readUInt16BE(deltas + i * 2), ro = b.readUInt16BE(ranges + i * 2);
+      if (!ro) return (c + delta) & 0xffff;
+      const g = b.readUInt16BE(ranges + i * 2 + ro + (c - start) * 2);
+      return g ? (g + delta) & 0xffff : 0;
+    }
+    return 0;
+  };
+  const metrics = b.readUInt16BE(hhea + 34);
+  let sum = 0;
+  for (const c of WIDTH_SAMPLE) { const g = glyph(c.charCodeAt(0)); sum += b.readUInt16BE(hmtx + Math.min(g, metrics - 1) * 4); }
+  return sum;
+}
+ipcMain.handle('fonts:metrics', () => {
+  if (!cloudMetrics) {
+    cloudMetrics = {};
+    try {
+      const base = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'FontCache');
+      for (const ver of fs.readdirSync(base)) {
+        const dir = path.join(base, ver, 'CloudFonts');
+        if (!fs.existsSync(dir)) continue;
+        for (const fam of fs.readdirSync(dir)) {
+          for (const file of fs.readdirSync(path.join(dir, fam))) {
+            try { Object.assign(cloudMetrics, fontFileMetrics(fs.readFileSync(path.join(dir, fam, file)))); } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+  return cloudMetrics;
+});
+// The text a font's average width is measured on (renderer/docx-floating.js measures its stand-in on the same).
+const WIDTH_SAMPLE = 'The quick brown fox jumps over the lazy dog. PACK MY BOX WITH FIVE DOZEN LIQUOR JUGS 0123456789';
+// A TrueType/OpenType file's family and full names with its Windows ascent and descent and the width of
+// WIDTH_SAMPLE (all as parts of the em).
+function fontFileMetrics(b) {
+  const tables = {};
+  for (let i = 0, n = b.readUInt16BE(4); i < n; i++) { const o = 12 + i * 16; tables[b.toString('latin1', o, o + 4)] = b.readUInt32BE(o + 8); }
+  const { head, name } = tables, os2 = tables['OS/2'];
+  if (head == null || name == null || os2 == null) return {};
+  const upm = b.readUInt16BE(head + 18);
+  const m = { ascent: b.readUInt16BE(os2 + 74) / upm, descent: b.readUInt16BE(os2 + 76) / upm };
+  const width = sampleWidth(b, tables);
+  if (width) m.width = width / upm;
+  const out = {};
+  const strings = name + b.readUInt16BE(name + 4);
+  for (let i = 0, n = b.readUInt16BE(name + 2); i < n; i++) {
+    const r = name + 6 + i * 12;
+    const id = b.readUInt16BE(r + 6);
+    if (b.readUInt16BE(r) !== 3 || (id !== 1 && id !== 4 && id !== 16)) continue;
+    const len = b.readUInt16BE(r + 8), off = strings + b.readUInt16BE(r + 10);
+    let s = '';
+    for (let j = 0; j < len; j += 2) s += String.fromCharCode(b.readUInt16BE(off + j));
+    if (s) out[s] = m;
+  }
+  return out;
+}
+
+// Letter in the countries that use it, A4 everywhere else.
+function defaultPaper() {
+  return ['US', 'CA', 'MX', 'PH', 'CL', 'CO', 'VE', 'GT', 'CR', 'PA', 'DO', 'PR', 'SV', 'NI', 'BZ'].includes(app.getLocaleCountryCode()) ? 'Letter' : 'A4';
+}
 
 // ---------- recovery: unsaved work survives a crash or a power cut
 // While a document has unsaved edits, the window keeps a copy of it in <userData>/recovery (renderer/recovery.js).

@@ -305,7 +305,203 @@ const DocxEditor = (() => {
         if (decl) extra.push(`${sels.join(', ')} { ${decl} }`);
       }
     }
+    // Numbered and bulleted lists: Word puts a tab after the number, so the text lines up at the hanging indent.
+    // docx-preview writes the tab into the marker, where it shrinks to a space; give the marker the indent's width.
+    const listClasses = new Set();
+    for (const st of root.querySelectorAll('style')) {
+      let rules;
+      try { rules = st.sheet.cssRules; } catch { continue; }
+      for (const rule of rules) {
+        const m = rule.selectorText && /p\.([\w-]+-num-\d+-\d+):(?::)?before/.exec(rule.selectorText);
+        if (m && /\\9|\t/.test(rule.style.getPropertyValue('content'))) listClasses.add(m[1]);
+      }
+    }
+    for (const cls of listClasses) {
+      const p = root.querySelector(`p.${cls}`);
+      const hang = p ? -parseFloat(getComputedStyle(p).textIndent) : 0;
+      if (hang > 0) extra.push(`:where(.docx) p.${cls}::before { display: inline-block; min-width: ${hang}px; text-indent: 0; }`);
+    }
+    // Contextual spacing (Word's "Don't add space between paragraphs of the same style", set on List Paragraph).
+    for (const cls of (root.dataset.ddContextual || '').split(' ').filter(Boolean)) {
+      extra.push(`:where(.docx) p.${cls}:has(+ p.${cls}) { margin-bottom: 0; }`, `:where(.docx) p.${cls} + p.${cls} { margin-top: 0; }`);
+    }
+    // Word's default table cell padding (0.08" each side), unless the table says otherwise.
+    extra.push(':where(.docx table) td { padding-left: 7.2px; padding-right: 7.2px; }');
+    // Character spacing (docx-preview leaves it out): from styles, and from runs (DocxFloating.prepareCopy).
+    if (root._ddInfo && root._ddInfo.css) extra.push(root._ddInfo.css);
+    if (typeof DocxFloating !== 'undefined') extra.push(DocxFloating.runSpacingCss(root));
     if (extra.length) root.append(h('style', { text: extra.join('\n') }));
+    if (typeof DocxFloating !== 'undefined') DocxFloating.drawShapes(root, root._ddInfo);
+    wordSizes(root);
+    wordLineSpacing(root);
+    // An empty paragraph is one line tall in Word (docx-preview makes it 1em, a little shorter).
+    for (const p of root.querySelectorAll('section.docx p')) {
+      if (p.textContent.replace(/[​\s]/g, '') || p.querySelector('img, svg, br')) continue;
+      const lh = parseFloat(getComputedStyle(p).lineHeight);
+      if (lh) p.style.minHeight = `${lh}px`;
+    }
+  }
+
+  // Two things docx-preview leaves out, matched to the page by document order (layoutInfo below):
+  // - an empty paragraph is as tall as its paragraph mark's font size (Word keeps spacer lines as small as 1 pt);
+  // - a table row with an exact height is exactly that tall, and what doesn't fit is cut off, as Word prints it
+  //   (a web page never makes a row shorter than its text, so each cell's content goes in a box of that height).
+  function wordSizes(root) {
+    const info = root._ddInfo;
+    if (!info) return;
+    const empty = (el) => !el.textContent.replace(/[\u200b\ue000-\uf8ff\s]/g, '') && !el.querySelector('img, svg');
+    const ps = [...root.querySelectorAll('section.docx > article p')];
+    if (ps.length >= info.marks.length) info.marks.forEach((hp, i) => { if (hp && empty(ps[i])) ps[i].style.fontSize = `${hp / 2}pt`; });
+    // A line is as tall as the text on it in Word; in a web page a paragraph is never shorter than its own font
+    // (often 12 pt), so a spacer line holding a 1 pt space came out a full line tall. Paragraphs whose text is all
+    // smaller than the paragraph's own size take the size of their largest text.
+    for (const p of root.querySelectorAll('section.docx p')) {
+      let max = 0;
+      const w = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (!n.parentElement.closest('.dd-shape') && n.data.replace(/[​-]/g, '').length) max = Math.max(max, parseFloat(getComputedStyle(n.parentElement).fontSize));
+      if (p.querySelector('img, svg')) continue;
+      if (max && max < parseFloat(getComputedStyle(p).fontSize) - 0.5) p.style.fontSize = `${max}px`;
+    }
+    const trs = [...root.querySelectorAll('section.docx > article tr')].filter((tr) => !tr.closest('.dd-layout'));
+    if (trs.length !== info.rows.length) return;
+    info.rows.forEach((tw, i) => {
+      if (!tw) return;
+      const tr = trs[i];
+      const px = tw / 15;
+      tr.style.height = `${px}px`;
+      for (const td of tr.children) {
+        if (!/^T[DH]$/.test(td.tagName) || td.rowSpan > 1 || td.querySelector(':scope > .dd-row-clip')) continue;
+        const cs = getComputedStyle(td);
+        const inner = Math.max(0, px - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - parseFloat(cs.borderTopWidth) / 2 - parseFloat(cs.borderBottomWidth) / 2);
+        const box = h('div', { class: 'dd-row-clip' });
+        box.style.height = `${inner}px`;
+        // The cell's own vertical alignment applies inside the box.
+        box.style.justifyContent = { middle: 'center', bottom: 'flex-end' }[cs.verticalAlign] || 'flex-start';
+        while (td.firstChild) box.append(td.firstChild);
+        td.append(box);
+      }
+      // Borders and rounding can still add a fraction of a pixel per row, which adds up down a page of lines.
+      const over = tr.getBoundingClientRect().height - px;
+      if (over > 0.05) for (const box of tr.querySelectorAll(':scope > td > .dd-row-clip, :scope > th > .dd-row-clip')) box.style.height = `${Math.max(0, parseFloat(box.style.height) - over)}px`;
+    });
+  }
+
+  // Word's "single" line spacing is the font's own line height (about 1.15 times the size for Arial, 1.22 for
+  // Calibri), and "1.5 lines" or "double" multiply that. docx-preview writes those as plain multiples of the font size
+  // (line-height: 1), so lines came out tighter than in Word. Each paragraph whose line height is such a multiple
+  // gets it times its font's own line height.
+  const fontFactors = new Map();
+  function fontFactor(family) {
+    if (!fontFactors.has(family)) {
+      const probe = h('span', { text: 'Xg' });
+      probe.style.cssText = `position:absolute;visibility:hidden;font-family:${family};font-size:100px;line-height:normal;white-space:nowrap`;
+      document.body.append(probe);
+      const f = probe.getBoundingClientRect().height / 100;
+      probe.remove();
+      fontFactors.set(family, f > 0.9 && f < 1.6 ? f : 1.15);
+    }
+    return fontFactors.get(family);
+  }
+  function wordLineSpacing(root) {
+    const paras = [...root.querySelectorAll('p')];
+    // A multiple scales with the font size, a fixed height ("exactly 12 pt") doesn't: compare at two sizes.
+    const found = paras.map((p) => {
+      const cs = getComputedStyle(p);
+      if (cs.lineHeight === 'normal') return null;
+      const fs = parseFloat(cs.fontSize), lh = parseFloat(cs.lineHeight);
+      return fs && lh ? { p, fs, lh, family: cs.fontFamily } : null;
+    });
+    const saved = paras.map((p) => p.style.fontSize);
+    paras.forEach((p) => { p.style.fontSize = '200px'; });
+    const multiples = found.map((x) => x && Math.abs(parseFloat(getComputedStyle(x.p).lineHeight) / 200 - x.lh / x.fs) < 0.01);
+    paras.forEach((p, i) => { p.style.fontSize = saved[i]; });
+    found.forEach((x, i) => {
+      if (!x || !multiples[i]) return;
+      x.p.style.lineHeight = String(Math.round((x.lh / x.fs) * fontFactor(x.family) * 1000) / 1000);
+    });
+  }
+
+  // What the page needs from the XML that docx-preview doesn't give it: the style classes with contextual spacing,
+  // the paragraph-mark size (half-points) of each empty body paragraph, and each body table row's exact height
+  // (twips), both in document order (0 = nothing to do).
+  async function layoutInfo(source) {
+    const info = { contextual: '', marks: [], rows: [] };
+    try {
+      const zip = source instanceof JSZip ? source : await JSZip.loadAsync(source);
+      const main = await mainDocumentPath(zip);
+      const docFile = zip.file(main);
+      if (docFile) {
+        const doc = parseXml(await docFile.async('string'));
+        info.marks = partParagraphs(doc, 'body').map((p) => {
+          if ([...p.getElementsByTagNameNS(W, 't')].some((t) => t.textContent)) return 0;
+          const rPr = child(child(p, 'pPr') || p, 'rPr');
+          const sz = rPr && child(rPr, 'sz');
+          return sz ? +sz.getAttributeNS(W, 'val') || 0 : 0;
+        });
+        const body = partRoot(doc, 'body');
+        if (typeof DocxFloating !== 'undefined') {
+          const themeFile = zip.file(/theme\/theme\d*\.xml$/).sort((a, b) => a.name.localeCompare(b.name))[0];
+          info.drawings = DocxFloating.readDrawings(partParagraphs(doc, 'body'), themeFile ? await themeFile.async('string') : null);
+          await DocxFloating.loadPictures(info.drawings, zip, main);
+          // Shapes in headers and footers, with each part's paragraph text to tell which part a rendered header is.
+          info.hf = [];
+          const relsFile = zip.file(main.replace(/([^/]+)$/, '_rels/$1.rels'));
+          if (relsFile) {
+            for (const r of parseXml(await relsFile.async('string')).getElementsByTagNameNS(PKG_REL, 'Relationship')) {
+              const type = (r.getAttribute('Type') || '').split('/').pop();
+              if ((type !== 'header' && type !== 'footer') || r.getAttribute('TargetMode') === 'External') continue;
+              const path = resolve(main, r.getAttribute('Target'));
+              const f = zip.file(path);
+              if (!f) continue;
+              const hdoc = parseXml(await f.async('string'));
+              const paras = partParagraphs(hdoc, type);
+              const drawings = DocxFloating.readDrawings(paras, themeFile ? await themeFile.async('string') : null);
+              if (!drawings.some((d) => d.kind === 'shape')) continue;
+              await DocxFloating.loadPictures(drawings, zip, path);
+              info.hf.push({ drawings, sig: paras.map((p) => [...p.getElementsByTagNameNS(W, 't')].map((t) => t.textContent).join('').replace(/\s+/g, '')) });
+            }
+          }
+          const stylesFile = zip.file(main.replace(/[^/]+$/, 'styles.xml'));
+          info.css = DocxFloating.spacingCss(stylesFile ? await stylesFile.async('string') : '');
+          const fontFile = zip.file(main.replace(/[^/]+$/, 'fontTable.xml'));
+          info.css += await DocxFloating.fontFallbackCss(fontFile ? await fontFile.async('string') : '', themeFile ? await themeFile.async('string') : '');
+        }
+        info.rows = [...body.getElementsByTagNameNS(W, 'tr')].filter((tr) => { for (let a = tr.parentNode; a && a !== body; a = a.parentNode) if (EXCLUDE_ANCESTORS.has(a.localName)) return false; return true; }).map((tr) => {
+          const ht = child(child(tr, 'trPr') || tr, 'trHeight');
+          return ht && ht.getAttributeNS(W, 'hRule') === 'exact' ? +ht.getAttributeNS(W, 'val') || 0 : 0;
+        });
+      }
+      info.contextual = await contextualStyles(zip, main);
+    } catch { /* the page shows without these */ }
+    return info;
+  }
+
+  // The rendered class names of the paragraph styles with contextual spacing (styles.xml, following basedOn).
+  async function contextualStyles(zip, main) {
+    try {
+      const f = zip.file(main.replace(/[^/]+$/, 'styles.xml'));
+      if (!f) return '';
+      const xml = parseXml(await f.async('string'));
+      const byId = new Map();
+      for (const s of xml.getElementsByTagNameNS(W, 'style')) if (s.getAttributeNS(W, 'type') === 'paragraph') byId.set(s.getAttributeNS(W, 'styleId'), s);
+      const has = (s, seen = new Set()) => {
+        if (!s || seen.has(s)) return false;
+        seen.add(s);
+        const cs = child(child(s, 'pPr') || s, 'contextualSpacing');
+        if (cs && child(s, 'pPr')) return !/^(0|false|off)$/.test(cs.getAttributeNS(W, 'val') || '');
+        const based = child(s, 'basedOn');
+        return based ? has(byId.get(based.getAttributeNS(W, 'val')), seen) : false;
+      };
+      return [...byId].filter(([, s]) => has(s)).map(([id]) => `docx_${id.replace(/[ .]+/g, '-').replace(/[&]+/g, 'and').toLowerCase()}`).join(' ');
+    } catch { return ''; }
+  }
+
+  // A paragraph as drawn, to tell whether it was edited: tab widths and leaders (set by the layout) left out.
+  function paraSig(p) {
+    if (!p.querySelector('span.dd-tab')) return p.outerHTML;
+    const c = p.cloneNode(true);
+    for (const t of c.querySelectorAll('span.dd-tab')) { t.removeAttribute('style'); t.textContent = ''; }
+    return c.outerHTML;
   }
 
   class Editor {
@@ -315,6 +511,8 @@ const DocxEditor = (() => {
       this.history = [];         // package snapshots before structural edits (lists, tables, pictures...)
       this.future = [];
       this.nativeDepth = 0;      // edits the browser can undo itself since the last re-render
+      // Cells selected across a table are shown as selected (docx-tables.js).
+      document.addEventListener('selectionchange', () => { if (this.stage && this.stage.isConnected && this.paintCellSelection) this.paintCellSelection(); });
     }
 
     // Load (or reload) from package bytes. `restore` = { scrollTop, caretPara } to put the user back where they were.
@@ -350,8 +548,15 @@ const DocxEditor = (() => {
 
       // Marked copies for rendering.
       const mzip = await JSZip.loadAsync(bytes);
+      const mstyles = mzip.file(stylesPath) ? parseXml(await mzip.file(stylesPath).async('string')) : null;
       for (const part of this.parts) {
         const marked = part.doc.cloneNode(true);
+        if (['body', 'header', 'footer'].includes(part.kind) && typeof DocxFloating !== 'undefined') DocxFloating.dropShapeFallbacks(marked);
+        // Content controls in tables and run character spacing, made ready for docx-preview (order is unchanged).
+        if (typeof DocxFloating !== 'undefined') DocxFloating.prepareCopy(marked, mstyles);
+        // Table of contents entries in their own style, and paragraph styles outranking table styles, as in View
+        // (formatting only, read back against what was drawn, so nothing of it is saved).
+        if (part.kind === 'body' && typeof DocxFloating !== 'undefined') { DocxFloating.plainTocLinks(marked); DocxFloating.tableStyleOrder(marked, mstyles); }
         const midx = index(marked, part.kind, part.pi);
         midx.pinfo.forEach((pinf, i) => {
           const bm = wEl(marked, 'bookmarkStart', { id: 900000000 + i, name: `__ddp${part.pi}_${i}` });
@@ -366,23 +571,48 @@ const DocxEditor = (() => {
         });
         mzip.file(part.path, serialize(marked));
       }
+      if (mstyles) mzip.file(stylesPath, serialize(mstyles));
       const markedBytes = await mzip.generateAsync({ type: 'arraybuffer', compression: 'STORE' });
 
       const stage = document.createElement('div');
       stage.className = 'docx-view docx-edit-view';
       stage.style.visibility = 'hidden';
       this.host.replaceChildren(stage);
-      await docx.renderAsync(markedBytes, stage, null, {
+      const renderOpts = {
         className: 'docx', inWrapper: true, breakPages: false, ignoreLastRenderedPageBreak: true,
         renderHeaders: true, renderFooters: true, renderFootnotes: true, renderEndnotes: true,
         renderChanges: true, renderComments: true, useBase64URL: true, experimental: true,
-      });
+      };
+      await docx.renderAsync(markedBytes, stage, null, renderOpts);
       this.stage = stage;
       this.pageStyle = null;
+      // Tab stops from the paragraph's style as well as its own (docx-preview uses only its own), and each section's
+      // headers and footers as Word puts them on each page (layoutPages).
+      this.tabKey = null;
+      this.hf = null;
+      stage._ddTabs = null;
+      if (typeof DocxFloating !== 'undefined') {
+        const settingsFile = this.zip.file(this.docPath.replace(/[^/]+$/, 'settings.xml'));
+        const settings = settingsFile ? parseXml(await settingsFile.async('string')) : null;
+        const dts = settings && settings.getElementsByTagNameNS(W, 'defaultTabStop')[0];
+        const lists = [];
+        stage._ddTabs = { lists, step: ((dts && +dts.getAttributeNS(W, 'val')) || 720) / 15 };
+        this.tabKey = DocxFloating.tabKeyer(this.zip.file(stylesPath) ? parseXml(await this.zip.file(stylesPath).async('string')) : null, lists);
+        this.hf = await DocxFloating.editHeaders(bytes, renderOpts, lists);
+        if (this.hf) {
+          // Which header/footer part (relationship id) each rendered header and footer is.
+          this.hf.idOf = new Map();
+          const relsFile2 = this.zip.file(this.relsPath);
+          if (relsFile2) for (const r of parseXml(await relsFile2.async('string')).getElementsByTagNameNS(PKG_REL, 'Relationship')) this.hf.idOf.set(resolve(this.docPath, r.getAttribute('Target') || ''), r.getAttribute('Id'));
+        }
+      }
+      stage._ddInfo = await layoutInfo(this.zip);
+      stage.dataset.ddContextual = stage._ddInfo.contextual;
       this.inheritRunStyles();
       this.tagRendering();
       stage.style.visibility = '';
       this.wire();
+      if (this.wireTableResize) this.wireTableResize();
       // Pictures that finish loading change heights, so the pages are laid out again.
       // Only pictures: not the copies of the header and footer on each page, and not the layout's own <style> (setting
       // its rules fires 'load' too), since the layout makes those and would run again and again.
@@ -392,6 +622,8 @@ const DocxEditor = (() => {
       }, true);
       this.nativeDepth = 0;
       this.drawPageMarkers();
+      // docx-preview sizes its tab spans its own way half a second after drawing; they are sized again after that.
+      setTimeout(() => { if (this.stage === stage) this.drawPageMarkers(); }, 650);
       // Lay the pages out again when the text changes size after this (fonts and pictures finishing loading, the tab
       // shown again), but not for the size change the layout itself makes.
       if (this.sizeWatch) this.sizeWatch.disconnect();
@@ -462,7 +694,22 @@ const DocxEditor = (() => {
         if (run && (!run.simple || isDeleted(run))) span.contentEditable = 'false';
       });
       stage.querySelectorAll('del').forEach((d) => { d.contentEditable = 'false'; });
-      stage.querySelectorAll('span[class*="tab-stop"]').forEach((t) => { t.dataset.ddTab = '1'; t.contentEditable = 'false'; });
+      stage.querySelectorAll('span[class*="tab-stop"]').forEach((t) => {
+        t.dataset.ddTab = '1'; t.contentEditable = 'false';
+        // Sized by DocxFloating.layoutTabs from the paragraph's full list of stops.
+        const p = t.closest('p');
+        const node = this.tabKey && p && p.dataset.ddP !== undefined ? this.paraNode(p.dataset.ddP) : null;
+        if (node) { t.classList.add('dd-tab'); t.dataset.t = this.tabKey(node); }
+      });
+      // Table heading rows (Word's "repeat as header row"), repeated where a table carries on to the next page.
+      stage.querySelectorAll('section.docx > article tr').forEach((tr) => {
+        const p = tr.querySelector('p[data-dd-p]');
+        let n = p ? this.paraNode(p.dataset.ddP) : null;
+        while (n && n.localName !== 'tr') n = n.parentNode;
+        const pr = n && child(n, 'trPr');
+        const th = pr && child(pr, 'tblHeader');
+        if (th && !/^(0|false|off)$/i.test(th.getAttributeNS(W, 'val') || '')) tr.dataset.ddHead = '1';
+      });
       stage.querySelectorAll('a').forEach((a) => {
         const r = a.querySelector('[data-dd-r]');
         const run = r && this.runAt(+r.dataset.ddR);
@@ -509,7 +756,7 @@ const DocxEditor = (() => {
       this.paraStyle0 = new Map();
       stage.querySelectorAll('p[data-dd-p]').forEach((p) => {
         if (this.paraSig.has(p.dataset.ddP)) return;
-        this.paraSig.set(p.dataset.ddP, p.outerHTML);
+        this.paraSig.set(p.dataset.ddP, paraSig(p));
         this.paraStyle0.set(p.dataset.ddP, { textAlign: p.style.textAlign, marginLeft: p.style.marginLeft });
       });
       this.runStyle0 = new Map();
@@ -532,6 +779,12 @@ const DocxEditor = (() => {
           e.preventDefault();
           const html = e.clipboardData.getData('text/html');
           const text = e.clipboardData.getData('text/plain');
+          // A picture on the clipboard (a screenshot, or "Copy image"): pasted as a picture.
+          const file = [...e.clipboardData.items].filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile())[0];
+          const onlyPicture = !html || !html.replace(/<img\b[^>]*>/gi, '').replace(/<[^>]+>/g, '').trim();
+          if (file && onlyPicture && this.opts.onPasteImage) { this.plainPaste = false; this.opts.onPasteImage(file); return; }
+          // Tables (copied in Doc Studio, Word, Excel or a web page) are pasted as real Word tables.
+          if (html && !this.plainPaste && /<table[\s>]/i.test(html) && this.pasteTables) { this.plainPaste = false; this.pasteTables(html).catch((err) => this.opts.onError && this.opts.onError(err)); return; }
           // Formatted paste keeps bold/italic/colours/links; Ctrl+Shift+V (or plain text) takes the formatting where it lands.
           if (html && !this.plainPaste) document.execCommand('insertHTML', false, cleanPastedHtml(html));
           else if (text) document.execCommand('insertText', false, text);
@@ -539,8 +792,16 @@ const DocxEditor = (() => {
         });
         a.addEventListener('drop', (e) => { if (e.dataTransfer && e.dataTransfer.types.includes('Files')) return; e.preventDefault(); });
         a.addEventListener('beforeinput', (e) => { if (this.suggesting) this.suggestInput(e); });
+        a.addEventListener('contextmenu', (e) => { if (this.tableMenu && this.opts.onCellColour) this.tableMenu(e, this.opts.onCellColour); });
         a.addEventListener('keydown', (e) => {
-          if (e.key === 'Tab' && !e.ctrlKey) { e.preventDefault(); this.insertTab(); }
+          if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
+            e.preventDefault();
+            // In a table, Tab moves to the next cell (Shift+Tab the previous one); Tab in the last cell adds a row.
+            if (this.tableTab && this.tableTab(e.shiftKey)) return;
+            if (!e.shiftKey) this.insertTab();
+            return;
+          }
+          if ((e.key === 'Enter' || e.key === 'Backspace') && !e.ctrlKey && !e.altKey && !e.shiftKey && this.endListItem(e.key)) { e.preventDefault(); return; }
           if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') this.plainPaste = true;
         });
       }
@@ -699,56 +960,112 @@ const DocxEditor = (() => {
       const keepTop = scroller ? scroller.scrollTop : 0;
       if (!this.pageStyle) { this.pageStyle = document.createElement('style'); this.stage.prepend(this.pageStyle); }
       this.pageStyle.textContent = '';
-      this.stage.querySelectorAll('.dd-page-sheet, .dd-hf-clone, .dd-page-marker').forEach((m) => m.remove());
+      // (.dd-layout: rows added to tables that carry on to the next page.)
+      this.stage.querySelectorAll('.dd-page-sheet, .dd-hf-clone, .dd-page-marker, .dd-layout').forEach((m) => m.remove());
       this.stage.querySelectorAll('section.docx.dd-paged').forEach((s) => s.classList.remove('dd-paged'));
       this.pages = [];
+      // Tabs first: they can change where lines wrap.
+      if (typeof DocxFloating !== 'undefined' && this.stage._ddTabs) DocxFloating.layoutTabs(this.stage);
       if (this.stage.closest('.pageless')) return;
       const rules = [];
       const later = [];
-      [...this.stage.querySelectorAll('section.docx')].forEach((section, si) => {
+      const secs = [...this.stage.querySelectorAll('section.docx')];
+      // Word's plan of headers, footers and page numbers, when it matches the sections drawn.
+      const plan = this.hf && this.hf.plan.sections.length === secs.length ? this.hf.plan : null;
+      // Empty lines (left over at the end of a section, they stay on its last page as in Word).
+      const blank = (b) => b.tagName === 'P' && !b.textContent.replace(/[\s\u200b]/g, '') && !b.querySelector('img, svg, canvas, table') && !this.pageBreakIn(b);
+      secs.forEach((section, si) => {
         section.dataset.ddSec = si;
         section.classList.remove('dd-paged');
         const article = section.querySelector(':scope > article');
         const pageH = parseFloat(getComputedStyle(section).minHeight) || 0; // in px (the inline value is in points)
         // Text in columns flows side by side, so heights don't tell where pages end: such a section stays one sheet.
-        if (!article || !pageH || (parseInt(getComputedStyle(article).columnCount, 10) || 1) > 1) { this.pages.push({ section, top: 0, height: section.offsetHeight }); return; }
+        if (!article || !pageH || (parseInt(getComputedStyle(article).columnCount, 10) || 1) > 1) { this.pages.push({ section, top: 0, height: section.offsetHeight }); later.push({ section, si, n: 0 }); return; }
         const cs = getComputedStyle(section);
         const header = section.querySelector(':scope > header');
         const footer = section.querySelector(':scope > footer');
         const P = pageH + GAP;
-        const bottomLimit = pageH - parseFloat(cs.paddingBottom) - (footer ? footer.offsetHeight + 8 : 0);
+        const s = plan ? plan.sections[si] : null;
+        // The section's own header and footer where Word puts them (as View does): the header at the header
+        // distance, the bottom of the footer's text at the footer distance.
+        if (s && s.mar) {
+          if (header) Object.assign(header.style, { marginTop: `${s.mar.header - s.mar.top}px`, minHeight: `${s.mar.top - s.mar.header}px` });
+          if (footer) Object.assign(footer.style, { marginBottom: `${s.mar.footer - s.mar.bottom}px`, minHeight: '' });
+        }
+        // The footer sits in the bottom margin; only a footer taller than the space below the text takes room from
+        // it, as in Word.
+        const bottomLimit = s && s.mar
+          ? pageH - parseFloat(cs.paddingBottom) - Math.max(0, (footer ? footer.offsetHeight : 0) - (s.mar.bottom - s.mar.footer))
+          : pageH - parseFloat(cs.paddingBottom) - (footer ? footer.offsetHeight + 8 : 0);
         const blocks = [...article.children];
-        if (!blocks.length) { this.pages.push({ section, top: 0, height: section.offsetHeight }); return; }
+        if (!blocks.length) { this.pages.push({ section, top: 0, height: section.offsetHeight }); later.push({ section, si, n: 0 }); return; }
         // Where text starts on a page (without the first paragraph's own top margin, which each page adds again).
         const aTop = blocks[0].offsetTop - (parseFloat(getComputedStyle(blocks[0]).marginTop) || 0);
+        const scale = (section.getBoundingClientRect().width / section.offsetWidth) || 1;
         let shift = 0, page = 0, first = 0, prevBottom = null, breakNext = false;
-        blocks.forEach((b, i) => {
+        const push = (b, i, top, gapBefore) => {
+          const next = Math.max(page + 1, Math.floor(top / P) + 1);
+          const by = next * P + aTop + (parseFloat(getComputedStyle(b).marginTop) || 0) - top;
+          rules.push(`section.docx[data-dd-sec="${si}"] > article > :nth-child(${i + 1}) { margin-top: ${(gapBefore + by).toFixed(2)}px !important; }`);
+          shift += by;
+          page = next;
+          first = i;
+          return top + by;
+        };
+        for (let i = 0; i < blocks.length; i++) {
+          const b = blocks[i];
           const h = b.offsetHeight;
           const gapBefore = prevBottom === null ? null : b.offsetTop - prevBottom;
-          prevBottom = b.offsetTop + h;
-          const top = b.offsetTop + shift;
+          let top = b.offsetTop + shift;
           // A Word page break starts a new page, as in View.
           const brk = this.pageBreakIn(b);
+          // A paragraph holding nothing but a page break ends its page, as in Word (it doesn't start the next one
+          // with an empty line).
+          if (brk === 'before' && !breakNext && !b.textContent.replace(/[\s\u200b]/g, '') && !b.querySelector('img, svg, canvas, table')) {
+            if (top + h > page * P + pageH) rules.push(`section.docx[data-dd-sec="${si}"] > article > :nth-child(${i + 1}) { display: none !important; }`);
+            breakNext = true;
+            prevBottom = b.offsetTop + h;
+            continue;
+          }
           const forced = gapBefore !== null && (breakNext || brk === 'before');
           breakNext = brk === 'after';
-          if (forced || (i > first && gapBefore !== null && top + h > page * P + bottomLimit)) {
-            const next = Math.max(page + 1, Math.floor(top / P) + 1);
-            const push = next * P + aTop + (parseFloat(getComputedStyle(b).marginTop) || 0) - top;
-            rules.push(`section.docx[data-dd-sec="${si}"] > article > :nth-child(${i + 1}) { margin-top: ${(gapBefore + push).toFixed(2)}px !important; }`);
-            shift += push;
-            page = next;
-            first = i;
-          } else if (top + h > page * P + bottomLimit) {
+          const over = top + h > page * P + bottomLimit;
+          if (!forced && over && i > first && blocks.slice(i).every(blank)) {
+            // Empty lines at the end of the section: no page of their own (those past the page's edge aren't shown).
+            for (let j = i; j < blocks.length; j++) if (blocks[j].offsetTop + shift + blocks[j].offsetHeight > page * P + pageH) rules.push(`section.docx[data-dd-sec="${si}"] > article > :nth-child(${j + 1}) { display: none !important; }`);
+            break;
+          }
+          // A table that doesn't fit is split between rows (rows carry on at the top of the next page), unless not
+          // even its first row fits here: then, like other blocks, it starts the next page.
+          let split = null;
+          if (!forced && over && b.tagName === 'TABLE') split = this.splitRows(b, top, page, P, aTop, bottomLimit, i === first || gapBefore === null, scale);
+          if (forced || (over && split == null && i > first && gapBefore !== null)) {
+            top = push(b, i, top, gapBefore);
+            if (b.tagName === 'TABLE' && top + b.offsetHeight > page * P + bottomLimit) split = this.splitRows(b, top, page, P, aTop, bottomLimit, true, scale);
+          }
+          if (split != null) page = split;
+          else if (top + h > page * P + bottomLimit) {
             // A block taller than the page: it runs on; the next block goes on the page after it ends.
             page = Math.max(page, Math.floor((top + h) / P));
           }
-        });
+          prevBottom = b.offsetTop + b.offsetHeight;
+        }
         const n = page + 1;
         rules.push(`section.docx[data-dd-sec="${si}"] { min-height: ${n * pageH + (n - 1) * GAP}px !important; }`);
         section.classList.add('dd-paged');
-        later.push({ section, header, footer, n, P, pageH });
+        later.push({ section, si, s, header, footer, n, P, pageH });
       });
       this.pageStyle.textContent = rules.join('\n');
+      if (typeof DocxFloating !== 'undefined') {
+        DocxFloating.place(this.stage, this.stage._ddInfo, (p) => {
+          const section = p.closest('section.docx');
+          if (!section) return {};
+          const pageH = parseFloat(getComputedStyle(section).minHeight) || 0;
+          const y = (p.getBoundingClientRect().top - section.getBoundingClientRect().top) / ((section.getBoundingClientRect().width / section.offsetWidth) || 1);
+          const P = this.pages.length > 1 ? this.pages[1].top - this.pages[0].top : 0;
+          return { container: section, top: P > 0 ? Math.floor(y / P) * P : 0, pageH };
+        });
+      }
       if (scroller && scroller.scrollTop !== keepTop) scroller.scrollTop = keepTop;
       this.laidOut = `${this.stage.offsetWidth}x${this.stage.offsetHeight}`;
       // Sheets behind the text, and the header and footer repeated on every page (copies that can't be edited:
@@ -764,8 +1081,14 @@ const DocxEditor = (() => {
         d.setAttribute('aria-hidden', 'true');
         return d;
       };
-      for (const { section, header, footer, n, P, pageH } of later) {
+      const total = later.reduce((t, L) => t + (L.n || 1), 0);
+      const late = [];
+      let num = 0;
+      for (const { section, si, s, header, footer, n, P, pageH } of later) {
+        if (!n) { num++; continue; }
         const footTop = footer ? footer.offsetTop - (n - 1) * P : 0;
+        const shown = { header: false, footer: false };
+        const cs = getComputedStyle(section);
         for (let k = 0; k < n; k++) {
           const sheet = document.createElement('div');
           sheet.className = 'dd-page-sheet';
@@ -774,11 +1097,134 @@ const DocxEditor = (() => {
           sheet.style.height = `${pageH}px`;
           section.append(sheet);
           this.pages.push({ section, sheet, top: k * P, height: pageH });
-          const place = (el, top) => { const c = copy(el); Object.assign(c.style, { position: 'absolute', top: `${top}px`, left: `${el.offsetLeft}px`, width: `${el.offsetWidth}px`, margin: '0' }); section.append(c); };
-          if (header && k > 0) place(header, k * P + header.offsetTop);
-          if (footer && k < n - 1) place(footer, k * P + footTop);
+          const place = (el, top) => {
+            const c = copy(el);
+            Object.assign(c.style, { position: 'absolute', top: `${top}px`, left: `${el.offsetLeft}px`, width: `${el.offsetWidth}px`, margin: '0' });
+            // Shapes placed on the first page (DocxFloating.place) keep the same place on this page: measured from
+            // the header or footer, which the copy stands in for.
+            const scale = (el.getBoundingClientRect().width / el.offsetWidth) || 1;
+            const er = el.getBoundingClientRect();
+            const originals = [...el.querySelectorAll('.dd-shape')];
+            c.querySelectorAll('.dd-shape').forEach((sh, i) => {
+              const o = originals[i];
+              if (!o || o.style.position !== 'absolute' || !o.offsetParent) return;
+              const pr = o.offsetParent.getBoundingClientRect();
+              const dx = (pr.left - er.left) / scale + o.offsetParent.clientLeft, dy = (pr.top - er.top) / scale + o.offsetParent.clientTop;
+              Object.assign(sh.style, { left: `${(parseFloat(o.style.left) || 0) + dx}px`, top: `${(parseFloat(o.style.top) || 0) + dy}px` });
+            });
+            section.append(c);
+          };
+          if (!s) {
+            if (header && k > 0) place(header, k * P + header.offsetTop);
+            if (footer && k < n - 1) place(footer, k * P + footTop);
+            continue;
+          }
+          // As Word: the section's (or an earlier section's) first-page, even-page or default part, with this page's
+          // number. The section's own header (on its first page) and footer (on its last) stay editable where they
+          // are the part Word shows there.
+          num = k === 0 && s.start != null ? s.start : num + 1;
+          const type = s.titlePg && k === 0 ? 'first' : plan.evenOdd && num % 2 === 0 ? 'even' : 'default';
+          const label = DocxFloating.pageLabel(num, s.fmt);
+          for (const kind of ['header', 'footer']) {
+            const id = s[kind][type] || null;
+            const own = kind === 'header' ? header : footer;
+            if (own && k === (kind === 'header' ? 0 : n - 1) && id && this.partIdOf(own) === id) {
+              shown[kind] = true;
+              late.push({ own, sel: `section.docx[data-dd-sec="${si}"] > ${kind}`, label });
+              continue;
+            }
+            const t = id && this.hf.tpl[kind].get(id);
+            if (!t) continue;
+            const c = copy(t);
+            const left = parseFloat(cs.paddingLeft) || 0;
+            Object.assign(c.style, { position: 'absolute', top: '0px', left: `${left}px`, width: `${section.clientWidth - left - (parseFloat(cs.paddingRight) || 0)}px`, margin: '0', minHeight: '' });
+            c.querySelectorAll('.dd-page-num').forEach((x) => { x.textContent = label; });
+            c.querySelectorAll('.dd-page-count').forEach((x) => { x.textContent = String(total); });
+            section.append(c);
+            // The header starts at the header distance; the footer's text ends at the footer distance.
+            const m = s.mar || { header: 48, footer: 48 };
+            c.style.top = `${kind === 'header' ? k * P + m.header : k * P + pageH - m.footer - c.offsetHeight}px`;
+          }
+        }
+        // The section's own header or footer, where Word shows another part (or none), isn't shown.
+        for (const kind of ['header', 'footer']) if (s && (kind === 'header' ? header : footer) && !shown[kind]) late.push({ hide: `section.docx[data-dd-sec="${si}"] > ${kind}` });
+      }
+      // Page numbers in the editable header and footer: the page's own number in place of the one saved in the file
+      // (shown by a style rule, so the text itself is unchanged).
+      const extra = [];
+      for (const x of late) {
+        if (x.hide) { extra.push(`${x.hide} { visibility: hidden !important; }`); continue; }
+        for (const span of x.own.querySelectorAll('[data-dd-r]')) {
+          const run = this.runAt(+span.dataset.ddR);
+          let p = run && run.node;
+          while (p && p.localName !== 'p') p = p.parentNode;
+          const kind = p && DocxFloating.pageFieldRuns(p).get(run.node);
+          if (!kind) continue;
+          const fs = getComputedStyle(span).fontSize;
+          extra.push(`${x.sel} [data-dd-r="${span.dataset.ddR}"] { font-size: 0 !important; }`, `${x.sel} [data-dd-r="${span.dataset.ddR}"]::after { content: "${kind === 'PAGE' ? x.label : total}"; font-size: ${fs}; }`);
         }
       }
+      if (extra.length) this.pageStyle.textContent += `\n${extra.join('\n')}`;
+      // Tabs in the header and footer copies.
+      if (this.stage._ddTabs && this.stage.querySelector('.dd-hf-clone .dd-tab')) DocxFloating.layoutTabs(this.stage);
+    }
+
+    // The header/footer part (relationship id) a rendered header or footer shows.
+    partIdOf(el) {
+      const p = el.querySelector('[data-dd-p]');
+      const part = p && this.parts[+p.dataset.ddP.split(':')[0]];
+      return part && this.hf && this.hf.idOf ? this.hf.idOf.get(part.path) || null : null;
+    }
+
+    // Splits a table that runs past the page between rows, as Word does: a gap row (not part of the document) moves
+    // the rest to the top of the next page, after copies of the table's heading rows. A row is never split, nor are
+    // rows joined by a cell merged down across them. `top` is where the table starts in the section's pages.
+    // Returns the page the table ends on, or null when not even its first row fits on this page (and `must` is not
+    // set): then the table moves to the next page whole.
+    splitRows(table, top, page, P, aTop, limit, must, scale) {
+      const rows = [...table.rows].filter((r) => !r.classList.contains('dd-layout'));
+      let head = 0;
+      while (head < rows.length && rows[head].dataset.ddHead) head++;
+      if (rows.length - head < 1) return null;
+      const spans = (i) => rows.slice(0, i).some((r, j) => [...r.cells].some((c) => c.rowSpan > 1 && j + c.rowSpan > i));
+      const cols = Math.max(1, ...rows.map((r) => [...r.cells].reduce((t, c) => t + (c.colSpan || 1), 0)));
+      let start = 0;
+      for (let guard = 0; guard < 500; guard++) {
+        const t0 = table.getBoundingClientRect().top;
+        const at = (r) => top + (r.getBoundingClientRect().top - t0) / scale;
+        const lim = page * P + limit;
+        let k = rows.findIndex((r, i) => i >= start && at(r) + r.offsetHeight > lim);
+        if (k < 0) return page;
+        const min = start ? start + 1 : head + 1;
+        while (k >= min && spans(k)) k--;
+        if (k < min) {
+          if (!start && !must) return null;
+          k = Math.max(min, 1);
+          while (k < rows.length && spans(k)) k++;
+          if (k >= rows.length) return page;
+        }
+        const gap = document.createElement('tr');
+        gap.className = 'dd-layout dd-row-gap';
+        gap.contentEditable = 'false';
+        gap.setAttribute('aria-hidden', 'true');
+        const td = document.createElement('td');
+        td.colSpan = cols;
+        td.style.cssText = `height: ${Math.max(0, (page + 1) * P + aTop - at(rows[k])).toFixed(2)}px; padding: 0 !important; background: none !important; border-top: none !important; border-bottom: none !important; border-left-style: hidden !important; border-right-style: hidden !important;`;
+        gap.append(td);
+        rows[k].before(gap);
+        // The heading rows again (copies that can't be edited and aren't saved).
+        for (const r of rows.slice(0, head)) {
+          const c = r.cloneNode(true);
+          c.classList.add('dd-layout');
+          c.contentEditable = 'false';
+          c.setAttribute('aria-hidden', 'true');
+          for (const x of [c, ...c.querySelectorAll('*')]) { x.removeAttribute('id'); for (const key of Object.keys(x.dataset)) if (key.startsWith('dd')) delete x.dataset[key]; }
+          rows[k].before(c);
+        }
+        page++;
+        start = k;
+      }
+      return page;
     }
 
     // ---------- commands used by the toolbar
@@ -796,7 +1242,7 @@ const DocxEditor = (() => {
       const sel = getSelection();
       if (!sel.rangeCount) return [];
       const r = sel.getRangeAt(0);
-      const all = this.areas.flatMap((a) => [...a.querySelectorAll('p')]).filter((p) => !p.closest('[data-dd-r]'));
+      const all = this.areas.flatMap((a) => [...a.querySelectorAll('p')]).filter((p) => !p.closest('[data-dd-r], .dd-layout'));
       const hit = all.filter((p) => r.intersectsNode(p));
       if (hit.length) return hit;
       const p = this.caretParagraph();
@@ -857,6 +1303,31 @@ const DocxEditor = (() => {
       if (!ps.length) return;
       ps.forEach((p) => { p.dataset.ddList = kind; });
       return this.structural(null);
+    }
+
+    // Enter on an empty list item ends the list; Backspace at the start of an item removes its number first, as in
+    // Word. Returns true when it handled the key.
+    endListItem(key) {
+      const sel = getSelection();
+      if (!sel.rangeCount || !sel.getRangeAt(0).collapsed || this.suggesting) return false;
+      const p = this.caretParagraph();
+      if (!p || p.dataset.ddP === undefined || partOf(p.dataset.ddP) !== 0) return false;
+      const numbered = p.dataset.ddList ? !!LIST_KINDS[p.dataset.ddList] : /-num-\d+-\d+/.test(p.className);
+      if (!numbered) return false;
+      const plain = (s) => s.replace(/[​-]/g, '');
+      if (key === 'Enter' && plain(p.textContent).trim()) return false;
+      if (key === 'Backspace') {
+        const before = document.createRange();
+        before.selectNodeContents(p);
+        before.setEnd(sel.anchorNode, sel.anchorOffset);
+        if (plain(before.toString())) return false;
+      }
+      p.dataset.ddList = key === 'Enter' ? 'end' : 'none';
+      this.structural(null).then(() => {
+        const q = this.caretParagraph();
+        if (q) { const r = document.createRange(); r.selectNodeContents(q); r.collapse(true); getSelection().removeAllRanges(); getSelection().addRange(r); }
+      }).catch((err) => this.opts.onError && this.opts.onError(err));
+      return true;
     }
 
     insertTable(rows, cols) {
@@ -931,7 +1402,7 @@ const DocxEditor = (() => {
       for (const area of this.areas) {
         let lastId = null;
         for (const p of area.querySelectorAll('p')) {
-          if (p.closest('[data-dd-r]')) continue;
+          if (p.closest('[data-dd-r], .dd-layout')) continue;
           const id = p.dataset.ddP !== undefined ? p.dataset.ddP : lastId;
           if (id == null) continue;
           lastId = id;
@@ -959,6 +1430,7 @@ const DocxEditor = (() => {
       const extraFiles = {};
       let ctTypes = null;
       let caretNode = null;
+      const marked = [];
       let bodyDoc = null;
       let bodyOutputs = null;
       let bodyRels = null;
@@ -967,6 +1439,7 @@ const DocxEditor = (() => {
         const res = await this.buildPart(part, extraFiles);
         builtParts.set(part.path, res);
         if (res.caretNode) caretNode = res.caretNode;
+        marked.push(...res.marked);
         if (part.kind === 'body') { bodyDoc = res.doc; bodyOutputs = res; bodyRels = res.rels; }
       }
       const otherDocs = new Map(); // other XML parts read or created by a structural edit
@@ -975,7 +1448,7 @@ const DocxEditor = (() => {
       // Structural edit (insert table/image/break) at the caret.
       if (opts.structural) {
         const sctx = {
-          doc, caretNode: caretNode && caretNode.ownerDocument === doc ? caretNode : lastBodyBlock(body),
+          doc, caretNode: caretNode && caretNode.ownerDocument === doc ? caretNode : lastBodyBlock(body), marked,
           addRel: (type, target) => bodyRels.add(type, target),
           addMedia: async (bytes, ext) => {
             const dir = this.docPath.replace(/[^/]+$/, 'media/');
@@ -1070,12 +1543,21 @@ const DocxEditor = (() => {
       // Lists toggled on paragraphs (any part).
       const listed = [...this.stage.querySelectorAll('p[data-dd-list]')];
       if (listed.length) {
-        const numbering = await this.ensureNumbering((t, x) => bodyRels.add(t, x), extraFiles, () => ctTypes, (v) => { ctTypes = v; });
+        const numbering = listed.some((p) => LIST_KINDS[p.dataset.ddList]) ? await this.ensureNumbering((t, x) => bodyRels.add(t, x), extraFiles, () => ctTypes, (v) => { ctTypes = v; }) : {};
         for (const domP of listed) {
           const node = this.outputFor(domP, bodyOutputs);
           if (!node) continue;
           const pdoc = node.ownerDocument;
           const pPr = node.firstChild && isW(node.firstChild, 'pPr') ? node.firstChild : (() => { const x = wEl(pdoc, 'pPr'); node.insertBefore(x, node.firstChild); return x; })();
+          // Ending a list item: 'none' drops its number and keeps the indent (Backspace), 'end' also leaves the
+          // list paragraph style (Enter on an empty item), as in Word.
+          if (domP.dataset.ddList === 'none' || domP.dataset.ddList === 'end') {
+            if (child(pPr, 'numPr')) removeChild(pPr, 'numPr');
+            else { const off = wEl(pdoc, 'numPr'); off.append(wEl(pdoc, 'ilvl', { val: 0 }), wEl(pdoc, 'numId', { val: 0 })); setOrdered(pPr, off, PPR_ORDER); } // numbered by its style
+            const ps = child(pPr, 'pStyle');
+            if (domP.dataset.ddList === 'end' && ps && /^ListParagraph$/i.test(ps.getAttributeNS(W, 'val'))) removeChild(pPr, 'pStyle');
+            continue;
+          }
           const cur = child(pPr, 'numPr');
           const curId = cur && child(cur, 'numId') ? child(cur, 'numId').getAttributeNS(W, 'val') : null;
           const wantId = numbering[domP.dataset.ddList];
@@ -1091,7 +1573,7 @@ const DocxEditor = (() => {
         const at = partParagraphs(doc, 'body').indexOf(caretNode);
         if (at >= 0) caretKey = `0:${at}`;
       }
-      if (!opts.keepCaret) this.stage.querySelectorAll('[data-dd-caret]').forEach((p) => delete p.dataset.ddCaret);
+      if (!opts.keepCaret) this.stage.querySelectorAll('[data-dd-caret], [data-dd-mark]').forEach((p) => { delete p.dataset.ddCaret; delete p.dataset.ddMark; });
       out.file(this.docPath, serialize(doc));
       if (bodyRels.changed) out.file(this.relsPath, serialize(bodyRels.doc));
       if (ctTypes) out.file('[Content_Types].xml', serialize(ctTypes));
@@ -1134,6 +1616,7 @@ const DocxEditor = (() => {
       const touched = new Map();          // paragraph key -> output paragraph that received its runs
       const outputs = new Map();          // paragraph key -> [nodes]
       let caretNode = null;
+      const marked = [];              // output paragraphs of DOM paragraphs marked for a structural edit
       let changed = false;
       const run = (id) => (Math.floor(id / PART_BASE) === pi ? idx.runs[id % PART_BASE] : null);
       const ctx = { doc, idx, flushed, touched, linkRel, run, pi };
@@ -1151,6 +1634,7 @@ const DocxEditor = (() => {
           if (first && dom.length === 1 && this.isClean(domP, key)) node = pNode;
           else { node = this.buildParagraph(domP, key, { first, keepSect: hasSect && last }, ctx); changed = true; }
           if (domP.dataset.ddCaret) caretNode = node;
+          if (domP.dataset.ddMark) marked.push(node);
           list.push(node);
         });
         outputs.set(key, list);
@@ -1223,7 +1707,7 @@ const DocxEditor = (() => {
       } else {
         for (const note of kids(root)) if (!kids(note).some((c) => isW(c, 'p'))) note.append(wEl(doc, 'p'));
       }
-      return { doc, rels, outputs, caretNode, changed };
+      return { doc, rels, outputs, caretNode, marked, changed };
     }
 
     outputFor(domP, res) {
@@ -1234,7 +1718,7 @@ const DocxEditor = (() => {
     }
 
     isClean(domP, key) {
-      return domP.outerHTML === this.paraSig.get(key) && !domP.dataset.ddStyle && !domP.dataset.ddList && !domP.dataset.ddIndent && !domP.dataset.ddSpacing && !domP.dataset.ddInd && !domP.dataset.ddBorder;
+      return paraSig(domP) === this.paraSig.get(key) && !domP.dataset.ddStyle && !domP.dataset.ddList && !domP.dataset.ddIndent && !domP.dataset.ddSpacing && !domP.dataset.ddInd && !domP.dataset.ddBorder;
     }
 
     // Build a new w:p for an edited DOM paragraph that came from source paragraph `key`.
@@ -1420,13 +1904,13 @@ const DocxEditor = (() => {
       const walk = (node) => {
         for (const c of node.childNodes) {
           if (c.nodeType === 3) {
-            const text = c.data.replace(/ /g, ' ').replace(/[-]/g, '');
+            const text = c.data.replace(/ /g, ' ').replace(/[-]/g, '').replace(/​/g, '');
             const sugg = c.parentElement.closest('.dd-sugg-ins, .dd-sugg-del');
             if (text) items.push({ k: 't', run: ctxRun, text, fmt: fmtOf(c), link: linkOf(c), change: sugg && domP.contains(sugg) ? (sugg.classList.contains('dd-sugg-del') ? 'del' : 'ins') : null });
             continue;
           }
           if (c.nodeType !== 1) continue;
-          if (c.classList.contains('dd-page-marker')) continue;
+          if (c.classList.contains('dd-page-marker') || c.classList.contains('dd-shape')) continue;
           if (c.dataset.ddR !== undefined) {
             const id = +c.dataset.ddR;
             const run = ctx.run(id);
@@ -1599,5 +2083,5 @@ const DocxEditor = (() => {
     return 'word/document.xml';
   }
 
-  return { Editor, inheritRunStyles, cleanPastedHtml, W, R, wEl, child, kids, isW, parseXml, serialize, LIST_KINDS };
+  return { Editor, inheritRunStyles, layoutInfo, fontFactor, cleanPastedHtml, W, R, wEl, child, kids, isW, parseXml, serialize, LIST_KINDS };
 })();
