@@ -4,11 +4,13 @@ Doc Studio by Griffith Software is a free Windows program for opening, editing, 
 spreadsheets, presentations, PDFs and Markdown files, keeping each file's own formatting. It works on your PC: your
 documents are not uploaded anywhere.
 
+**Product page:** [griffith.software/DocStudio](https://griffith.software/DocStudio)
+
 ![Doc Studio with a document open](docs/screenshot.webp)
 
 ## Download
 
-Download `DocStudio-Setup-1.0.1.exe` from the [latest release](https://github.com/Griffith-Software/Doc-Studio/releases/latest).
+Download `DocStudio-Setup-1.2.0.exe` from the [latest release](https://github.com/Griffith-Software/Doc-Studio/releases/latest).
 
 **Requirements:** Windows 10 (22H2) or Windows 11, 64-bit (x64). Nothing else to install.
 
@@ -17,7 +19,7 @@ Download `DocStudio-Setup-1.0.1.exe` from the [latest release](https://github.co
 The release page lists the SHA-256 of the installer. In PowerShell, in the folder you downloaded it to:
 
 ```powershell
-Get-FileHash .\DocStudio-Setup-1.0.1.exe -Algorithm SHA256
+Get-FileHash .\DocStudio-Setup-1.2.0.exe -Algorithm SHA256
 ```
 
 The value it prints must match the one on the release page.
@@ -41,7 +43,7 @@ then Run anyway. This release is not code-signed.
 ### Silent install and uninstall (for administrators)
 
 ```powershell
-.\DocStudio-Setup-1.0.1.exe /S
+.\DocStudio-Setup-1.2.0.exe /S
 & "$env:LOCALAPPDATA\Programs\Doc Studio\Uninstall Doc Studio.exe" /currentuser /S
 ```
 
@@ -95,14 +97,14 @@ the internet when you ask it to:
   own privacy policy, only if you choose to support. Doc Studio stores nothing about who supported it.
 
 Your settings, version history, backups, unsaved-work copies and templates stay in `%APPDATA%\Doc Studio`. The full privacy
-policy is on the [Doc Studio page](https://griffith.software/DocStudio.html).
+policy is on the [Doc Studio page](https://griffith.software/DocStudio).
 
 ## Support
 
 Doc Studio is free and provided as is, with no promise of support, fixes or new features. If you'd like to help keep
 it going, **Support This App** (on Home, in About, in Settings or in the Help menu) lets you pay what you want, one
-time or monthly. Found a problem or want a feature? Use the [feedback page](https://griffith.software/feedback.html). See the
-[terms](https://griffith.software/terms.html).
+time or monthly. Found a problem or want a feature? Use the [feedback page](https://griffith.software/feedback). See the
+[terms](https://griffith.software/terms).
 
 Doc Studio is an independent project. It is not made by, endorsed by, or affiliated with Microsoft, Google,
 Anthropic, OpenAI or The Document Foundation (LibreOffice), and those names belong to their owners. They are
