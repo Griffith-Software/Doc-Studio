@@ -3,7 +3,7 @@
 All notable changes to Doc Studio by Griffith Software. Versions before 1.0.1 were not released publicly (1.0.0 was
 withdrawn before anyone downloaded it; its notes are included below).
 
-## 1.2.1 - unreleased
+## 1.2.1 - 2026-12-18
 
 ### Changed
 

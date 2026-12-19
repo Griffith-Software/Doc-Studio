@@ -10,7 +10,7 @@ documents are not uploaded anywhere.
 
 ## Download
 
-Download `DocStudio-Setup-1.2.0.exe` from the [latest release](https://github.com/Griffith-Software/Doc-Studio/releases/latest).
+Download `DocStudio-Setup-1.2.1.exe` from the [latest release](https://github.com/Griffith-Software/Doc-Studio/releases/latest).
 
 **Requirements:** Windows 10 (22H2) or Windows 11, 64-bit (x64). Nothing else to install.
 
@@ -19,7 +19,7 @@ Download `DocStudio-Setup-1.2.0.exe` from the [latest release](https://github.co
 The release page lists the SHA-256 of the installer. In PowerShell, in the folder you downloaded it to:
 
 ```powershell
-Get-FileHash .\DocStudio-Setup-1.2.0.exe -Algorithm SHA256
+Get-FileHash .\DocStudio-Setup-1.2.1.exe -Algorithm SHA256
 ```
 
 The value it prints must match the one on the release page.
@@ -43,7 +43,7 @@ then Run anyway. This release is not code-signed.
 ### Silent install and uninstall (for administrators)
 
 ```powershell
-.\DocStudio-Setup-1.2.0.exe /S
+.\DocStudio-Setup-1.2.1.exe /S
 & "$env:LOCALAPPDATA\Programs\Doc Studio\Uninstall Doc Studio.exe" /currentuser /S
 ```
 
@@ -63,6 +63,9 @@ A silent uninstall keeps your Doc Studio data. Add `--delete-app-data` to delete
   and double borders), shapes and text boxes, pictures that wrap or float in front of or behind the text, lists that
   end with Enter or Backspace, headers and footers with page numbers, print preview, templates, and pasting tables
   and pictures. Help > Search the Menus finds any command by name or everyday word.
+- **Prints from one window:** the pages as they will print, with the printer, copies, orientation, pages, colour, paper
+  size and two-sided printing beside them. Word documents print one page per sheet, and Markdown is scaled to fit the
+  paper.
 - **Creates** new Markdown, documents, spreadsheets, presentations, PDFs and more, from Home or the + tab.
 - **Tools:** Convert, OCR (scan to text, using the text recognition built into Windows), Compare, Merge into one PDF,
   Split a PDF, Compress, Scan (from a scanner connected to your PC), and Phone (send photos and files between your

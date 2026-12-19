@@ -131,7 +131,7 @@
   WriteRegStr HKCU "Software\RegisteredApplications" "Doc Studio" "${DS_CAPS}"
   ; Settings > Installed apps: the website and the support page.
   WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "URLInfoAbout" "https://griffith.software"
-  WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "HelpLink" "https://griffith.software/feedback.html"
+  WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "HelpLink" "https://griffith.software/feedback"
   ; The Claude Code plugin starts this Doc Studio.exe, wherever it was installed.
   ${WordReplace} "$INSTDIR\Doc Studio.exe" "\" "/" "+" $R9
   FileOpen $R8 "$INSTDIR\resources\ai\claude-code\.mcp.json" w
