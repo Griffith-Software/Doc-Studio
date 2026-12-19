@@ -3,7 +3,26 @@
 All notable changes to Doc Studio by Griffith Software. Versions before 1.0.1 were not released publicly (1.0.0 was
 withdrawn before anyone downloaded it; its notes are included below).
 
-## 1.2.0 - unreleased
+## 1.2.1 - unreleased
+
+### Changed
+
+- Print opens one Print box: the preview, with the printer, copies, orientation, pages, colour, paper size and
+  two-sided printing beside it. Print sends the pages straight to the printer; More Settings… opens Windows' print
+  dialog for anything else. (Windows' own dialog can't show a preview of the pages for Doc Studio.) The printer and
+  settings you choose are remembered.
+- Markdown is scaled to fit the paper when you print it or export it as a PDF: wide tables and code stay inside
+  half-inch borders, a table that fits on one page isn't split over two, and every page uses the same text size.
+  Export as PDF uses the paper size chosen in the Print box, or this PC's usual one.
+
+### Fixed
+
+- Printing a Word document no longer adds an extra sheet after every page (a 14-page document printed on 28
+  sheets). Word pages now print one per sheet at the document's own page size, in Print and in Export as PDF.
+- Printing in the dark theme no longer prints a dark frame in the page margins.
+- Save as Template works when the document is open in View (it stopped with an error before).
+
+## 1.2.0 - 2026-12-10
 
 ### Added
 

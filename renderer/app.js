@@ -115,7 +115,7 @@ async function saveAsTemplate(tab) {
   if (!tab || tab.kind !== 'docx') { flash('Save as Template works with Word documents.'); return; }
   const v = await DocTools.form('Save as Template', [{ name: 'name', label: 'Template name', value: stem(tab.name).replace(/\s+\d+$/, '') }], 'Save');
   if (!v || !v.name.trim()) return;
-  const bytes = await nativeBytes(tab);
+  const bytes = await currentDocxBytes(tab);
   await desk.saveTemplate(v.name.trim(), new Uint8Array(bytes));
   flash(`Saved the template ${v.name.trim()}: File > New > From Template`);
 }
@@ -2090,7 +2090,47 @@ function paintTextHits(ta) {
 // Print and PDF export: copy the printable content into #print-root
 // ======================================================================
 
-function preparePrint() {
+// Paper sizes in inches, upright. The margin round Markdown pages, and the smallest scale that still reads well.
+const PAPER_INCHES = { Letter: [8.5, 11], Legal: [8.5, 14], A4: [8.27, 11.69], A5: [5.83, 8.27], A3: [11.69, 16.54], Tabloid: [11, 17] };
+const MD_MARGIN = 0.5, MD_SMALLEST = 0.6, MD_SMALLEST_TALL = 0.8;
+// Markdown has no pages of its own, so it is scaled to the paper: the largest scale (never above 100%) at which the
+// widest table or code line fits between the margins and each table, code block and quote fits on one page. One scale
+// for the whole document, so every page has the same text size. What still doesn't fit at the smallest scale wraps
+// (wide) or carries on over the page (tall).
+function fitMarkdown(root, opts) {
+  const md = root.querySelector('.markdown-body');
+  if (!md) return false;
+  // (Where the paper isn't known, as on the web, the narrowest and shortest of Letter and A4.)
+  let [w, hgt] = PAPER_INCHES[opts && opts.paper] || [8.27, 11];
+  if (opts && opts.landscape) [w, hgt] = [hgt, w];
+  const pageW = (w - 2 * MD_MARGIN) * 96 - 2, pageH = (hgt - 2 * MD_MARGIN) * 96 - 8;
+  md.style.zoom = '';
+  md.classList.remove('print-wrap');
+  root.classList.add('print-measure');
+  const blocks = [...md.querySelectorAll('table, pre, blockquote')];
+  const fit = (scale) => {
+    root.style.width = `${pageW / scale}px`;
+    root.style.setProperty('--print-page-h', `${Math.floor(pageH / scale)}px`);
+    return { wide: md.scrollWidth <= md.clientWidth + 1, tall: blocks.every((b) => b.offsetHeight <= pageH / scale) };
+  };
+  const scales = [];
+  for (let s = 100; s >= MD_SMALLEST * 100; s -= 2) scales.push(s / 100);
+  let scale = scales.find((s) => { const f = fit(s); return s >= MD_SMALLEST_TALL && f.wide && f.tall; });
+  if (!scale) scale = scales.find((s) => fit(s).wide); // a table too long for one page: only the width counts
+  if (!scale) {
+    md.classList.add('print-wrap');
+    scale = scales.find((s) => fit(s).wide) || MD_SMALLEST;
+  }
+  fit(scale);
+  // What is longer than a page starts where it stands and carries on (kept together, it would leave a page empty first).
+  for (const b of blocks) b.classList.toggle('print-long', b.offsetHeight > pageH / scale);
+  root.classList.remove('print-measure');
+  root.style.width = '';
+  md.style.zoom = String(scale);
+  return true;
+}
+// opts: the paper and orientation the pages are for.
+function preparePrint(opts) {
   if (!active || !active.printable) return false;
   const src = active.printable();
   if (!src) {
@@ -2105,41 +2145,184 @@ function preparePrint() {
     root.replaceChildren(clone);
   }
   root.className = `print-${active.kind}`;
+  // Word pages are laid out at the document's page size with its margins inside them: each prints on one sheet of
+  // that size, with no margins added (otherwise every page spills onto a second sheet).
+  printPage = null;
+  const live = [...active.body.querySelectorAll('.docx-wrapper > section.docx')];
+  if (live.length) {
+    // The page size the document sets (its sections' width and minimum height); each printed page is held to it, so
+    // a line running a few pixels past the bottom doesn't start another sheet.
+    const size = (sec) => { const cs = getComputedStyle(sec); return { w: sec.offsetWidth, h: parseFloat(cs.minHeight) || sec.offsetHeight }; };
+    const first = size(live[0]);
+    if (first.w > 96 && first.h > 96) {
+      printPage = { width: +(first.w / 96).toFixed(2), height: +(first.h / 96).toFixed(2) };
+      const copies = root.querySelectorAll('.docx-wrapper > section.docx');
+      live.forEach((sec, i) => { const c = copies[i]; if (!c) return; const z = size(sec); c.style.height = `${z.h}px`; c.style.minHeight = '0'; c.style.overflow = 'hidden'; });
+    }
+  }
+  const style = $('#print-page-style') || document.head.appendChild(h('style', { id: 'print-page-style' }));
+  const fitted = !printPage && active.kind === 'md' && fitMarkdown(root, opts);
+  // (White paper: otherwise the margins take the window's own background, dark in the dark theme.)
+  const layout = printPage ? `size: ${printPage.width}in ${printPage.height}in; margin: 0; ` : fitted ? `margin: ${MD_MARGIN}in; ` : '';
+  style.textContent = `@page { ${layout}background: #fff; }`;
   document.body.classList.add('has-print');
   return true;
 }
-function endPrint() { document.body.classList.remove('has-print'); const r = $('#print-root'); if (r) r.replaceChildren(); }
+// The page size of the document being printed (inches), when it has its own pages; null otherwise.
+let printPage = null;
+function endPrint() { document.body.classList.remove('has-print'); const r = $('#print-root'); if (r) r.replaceChildren(); const st = $('#print-page-style'); if (st) st.textContent = ''; }
 
-// Print shows a preview of the pages first (as Word's Print page does), then Windows' print dialog.
+// Print opens Doc Studio's Print box (as Chrome's and Word's): the pages as they will print, with the printer, copies,
+// way round, pages, colour, paper and two-sided printing beside them; Print sends the pages straight to the printer.
+// More Settings opens Windows' own print dialog. (Windows' dialog can't show a preview for Doc Studio: it only previews
+// pages handed to it before it opens.) Where pages can't be previewed (the web version), the print dialog opens.
+const PRINT_KEY = 'docstudio.print';
+function printChoices() { try { return JSON.parse(localStorage.getItem(PRINT_KEY)) || {}; } catch { return {}; } }
+// "1-3, 5" -> [{ from: 1, to: 3 }, { from: 5, to: 5 }]; null if it isn't a list of pages within 1..count.
+function parsePages(text, count) {
+  const out = [];
+  for (const part of String(text).split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
+    const m = /^(\d+)\s*(?:[-–]\s*(\d+))?$/.exec(part);
+    if (!m) return null;
+    const from = +m[1], to = m[2] ? +m[2] : from;
+    if (from < 1 || to < from || (count && to > count)) return null;
+    out.push({ from, to });
+  }
+  return out.length ? out : null;
+}
+// The paper size this PC uses (Letter or A4); null where it isn't known.
+async function usualPaper() { try { return desk.paper ? await desk.paper() : null; } catch { return null; } }
 async function doPrint() {
   if (active && active.beforePrint) await active.beforePrint();
-  if (!preparePrint()) return;
-  let pdf = null;
-  try { pdf = await desk.printPreview(); } catch (err) { logError(err); }
-  endPrint();
-  if (!pdf) return printNow();
-  const url = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
-  const pages = (() => { try { return (new TextDecoder('latin1').decode(pdf).match(/\/Type\s*\/Page[^s]/g) || []).length; } catch { return 0; } })();
+  const tab = active;
+  const saved = printChoices();
+  const state = { paper: saved.paper || (await usualPaper()), landscape: !!saved.landscape };
+  const render = async () => {
+    if (!preparePrint(state)) return null;
+    let pdf = null;
+    try { pdf = await desk.printPreview({ paper: state.paper, landscape: state.landscape, page: printPage }); } catch (err) { logError(err); }
+    endPrint();
+    return pdf;
+  };
+  const first = await render();
+  if (!first) { if (tab && tab.printable && tab.printable()) printNow(); return; }
+  const ownPages = !!printPage;
+
+  const field = (label, control, note) => h('label', { class: 'print-field' }, h('span', { text: label }), control, note || null);
+  const select = (options, value) => {
+    const el = h('select', null, ...options.map(([v, t]) => h('option', { value: v, text: t })));
+    if (value != null && options.some(([v]) => v === value)) el.value = value;
+    return el;
+  };
+  const printer = h('select', { disabled: true }, h('option', { text: 'Finding printers…' }));
+  const copies = h('input', { type: 'number', min: '1', max: '999', value: '1' });
+  const turn = select([['portrait', 'Portrait'], ['landscape', 'Landscape']], state.landscape ? 'landscape' : 'portrait');
+  const which = select([['all', 'All Pages'], ['some', 'Some Pages']], 'all');
+  const pagesText = h('input', { type: 'text', placeholder: 'For example 1-3, 5', hidden: true, 'aria-label': 'Pages to print' });
+  const pagesNote = h('small', { class: 'print-note', hidden: true });
+  const colour = select([['color', 'Colour'], ['bw', 'Black and White']], saved.color === false ? 'bw' : 'color');
+  const paper = h('select', { disabled: true });
+  const sides = select([['simplex', 'One Side'], ['longEdge', 'Both Sides, Flip on Long Edge'], ['shortEdge', 'Both Sides, Flip on Short Edge']], saved.sides || 'simplex');
+  const more = h('button', { type: 'button', class: 'link print-more', text: 'More Settings…' });
+  const status = h('small', { class: 'print-note' });
+  const frame = h('iframe', { class: 'print-preview-frame', title: 'Print preview' });
+  const count = h('span', { class: 'muted' });
+  const printBtn = h('button', { type: 'button', text: 'Print', disabled: true });
+  let url = null, pages = 0;
+  const show = (pdf) => {
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
+    frame.src = `${url}#toolbar=0&view=FitH`;
+    pages = (() => { try { return (new TextDecoder('latin1').decode(pdf).match(/\/Type\s*\/Page[^s]/g) || []).length; } catch { return 0; } })();
+    count.textContent = pages ? `${pages} page${pages === 1 ? '' : 's'}` : '';
+    checkPages();
+  };
+  const checkPages = () => {
+    const some = which.value === 'some';
+    pagesText.hidden = !some;
+    const bad = some && !parsePages(pagesText.value, pages);
+    pagesNote.hidden = !bad;
+    pagesNote.textContent = bad ? (pages ? `Type page numbers from 1 to ${pages}, such as 1-3, 5.` : 'Type page numbers, such as 1-3, 5.') : '';
+    printBtn.disabled = bad || printer.disabled;
+  };
   const back = h('div', { class: 'backdrop print-preview-back' });
-  const close = () => { back.remove(); URL.revokeObjectURL(url); };
-  const box = h('div', { class: 'dialog print-preview', role: 'dialog', 'aria-label': 'Print Preview' },
-    h('div', { class: 'print-preview-head' }, h('h3', { text: 'Print Preview' }), h('span', { class: 'muted', text: pages ? `${pages} page${pages === 1 ? '' : 's'}` : '' })),
-    h('iframe', { class: 'print-preview-frame', src: `${url}#toolbar=0&view=FitH`, title: 'Print preview' }),
+  const close = () => { back.remove(); if (url) URL.revokeObjectURL(url); };
+  const box = h('div', { class: 'dialog print-preview', role: 'dialog', 'aria-label': 'Print' },
+    h('div', { class: 'print-preview-head' }, h('h3', { text: 'Print' }), count),
+    h('div', { class: 'print-preview-body' },
+      frame,
+      h('div', { class: 'print-side' },
+        field('Printer', printer, status),
+        field('Copies', copies),
+        field('Orientation', turn, ownPages ? h('small', { class: 'print-note', text: 'Set by the document (Page Setup).' }) : null),
+        field('Pages', which, h('span', { class: 'print-pages' }, pagesText, pagesNote)),
+        field('Colour', colour),
+        field('Paper Size', paper, ownPages ? h('small', { class: 'print-note', text: 'Set by the document (Page Setup).' }) : null),
+        field('Print on Both Sides', sides),
+        more)),
     h('div', { class: 'dialog-actions' },
       h('button', { class: 'ghost', type: 'button', text: 'Close', onclick: close }),
-      h('button', { class: 'ghost', type: 'button', text: 'Save as PDF…', onclick: () => { close(); doExportPdf(); } }),
-      h('button', { type: 'button', text: 'Print…', onclick: () => { close(); printNow(); } })));
+      h('button', { class: 'ghost', type: 'button', text: 'Save as PDF…', onclick: () => { close(); doExportPdf({ paper: state.paper, landscape: state.landscape }); } }),
+      printBtn));
   back.append(box);
   back.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
   back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
   document.body.append(back);
-  box.querySelector('button:last-child').focus();
+  show(first);
+  printBtn.focus();
+
+  const rerender = async () => {
+    count.textContent = 'Updating…';
+    const pdf = await render();
+    if (pdf && back.isConnected) show(pdf);
+  };
+  turn.addEventListener('change', () => { state.landscape = turn.value === 'landscape'; rerender(); });
+  paper.addEventListener('change', () => { state.paper = paper.value; rerender(); });
+  which.addEventListener('change', () => { checkPages(); if (which.value === 'some') pagesText.focus(); });
+  pagesText.addEventListener('input', checkPages);
+  const choices = (dialog) => {
+    const c = {
+      printer: printer.value, copies: Math.min(999, Math.max(1, Math.round(+copies.value || 1))), landscape: state.landscape,
+      color: colour.value === 'color', sides: sides.value, paper: paper.value || state.paper,
+      pages: which.value === 'some' ? parsePages(pagesText.value, pages) : null, dialog, page: ownPages ? printPage : null,
+    };
+    try { localStorage.setItem(PRINT_KEY, JSON.stringify({ printer: c.printer, landscape: c.landscape, color: c.color, sides: c.sides, paper: c.paper })); } catch { /* not kept */ }
+    return c;
+  };
+  printBtn.addEventListener('click', () => { const c = choices(false); close(); printNow(c); });
+  more.addEventListener('click', () => { const c = choices(true); close(); printNow(c); });
+
+  // The printers (asked of Windows, which can take a moment).
+  const r = await desk.printers().catch(() => ({ ok: false, reason: 'no-response' }));
+  if (!back.isConnected) return;
+  if (!r.ok) {
+    printer.replaceChildren(h('option', { text: r.reason === 'no-printers' ? 'No printer set up' : 'No answer from Windows' }));
+    status.textContent = r.reason === 'no-printers' ? 'Add a printer in Windows Settings, or save as a PDF.' : "Windows' printing service isn't answering. You can save as a PDF instead.";
+    paper.replaceChildren(h('option', { text: state.paper || '' }));
+    more.hidden = true;
+    return;
+  }
+  printer.replaceChildren(...r.printers.map((p) => h('option', { value: p.name, text: p.isDefault ? `${p.label} (Default)` : p.label })));
+  const pick = r.printers.find((p) => p.name === saved.printer) || r.printers.find((p) => p.isDefault) || r.printers[0];
+  printer.value = pick.name;
+  printer.disabled = false;
+  paper.replaceChildren(...r.papers.map((p) => h('option', { value: p, text: p })));
+  paper.value = state.paper && r.papers.includes(state.paper) ? state.paper : r.paper;
+  paper.disabled = ownPages;
+  if (ownPages) paper.replaceChildren(h('option', { text: `${printPage.width} × ${printPage.height} in` }));
+  turn.disabled = ownPages;
+  if (!state.paper) state.paper = paper.value;
+  checkPages();
 }
-async function printNow() {
-  if (!preparePrint()) return;
-  flash('Opening the print dialog…');
-  const r = await desk.print();
+// opts: the Print box's choices (printed straight away, or Windows' print dialog with dialog: true); without them,
+// Windows' print dialog (or the browser's) opens.
+async function printNow(opts) {
+  if (!preparePrint(opts || { paper: await usualPaper() })) return;
+  flash(opts && !opts.dialog ? 'Sending to the printer…' : 'Opening the print dialog…');
+  // (Word pages keep their own page size in Windows' print dialog too.)
+  const r = await desk.print(opts || (printPage && desk.platform !== 'web' ? { page: printPage, dialog: true } : undefined));
   endPrint();
+  if (r && r.ok && opts && !opts.dialog) flash(`Sent to ${opts.printer}.`);
   if (r && (r.reason === 'no-response' || r.reason === 'no-printers')) {
     const c = await desk.confirm({ type: 'warning', message: r.reason === 'no-printers' ? 'No printer is set up on this PC.' : "Windows' printing service isn't answering.", detail: r.reason === 'no-printers' ? 'Add a printer in Windows Settings, or save the document as a PDF instead.' : 'A printer driver may be stuck. You can save the document as a PDF and print that later, or restart the PC and try again.', buttons: ['Export as PDF…', 'Cancel'], defaultId: 0, cancelId: 1 });
     if (c === 0) await doExportPdf();
@@ -2148,10 +2331,12 @@ async function printNow() {
     if (c === 0) await doExportPdf();
   }
 }
-async function doExportPdf() {
+// opts: the paper and orientation chosen in the Print box; otherwise this PC's usual paper, upright.
+async function doExportPdf(opts) {
   if (active && active.beforePrint) await active.beforePrint();
-  if (!preparePrint()) return;
-  const out = await desk.exportPdf((active.path ? active.path.replace(/\.[^.\\/]+$/, '') : stem(active.name)) + '.pdf');
+  const layout = opts || { paper: await usualPaper(), landscape: false };
+  if (!preparePrint(layout)) return;
+  const out = await desk.exportPdf((active.path ? active.path.replace(/\.[^.\\/]+$/, '') : stem(active.name)) + '.pdf', { ...layout, page: printPage });
   endPrint();
   if (out) flash(`Exported ${out.split(/[\\/]/).pop()}`);
 }

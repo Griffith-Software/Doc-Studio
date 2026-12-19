@@ -369,13 +369,30 @@ button.link:hover { filter: none; text-decoration-thickness: 2px; }
 
 /* ---------- printing: only #print-root is printed */
 #print-root { display: none; }
+/* Markdown is laid out out of sight to find the scale that fits the paper (app.js fitMarkdown), so its print rules
+   apply there too. */
+#print-root.print-measure { display: block; position: absolute; left: -100000px; top: 0; visibility: hidden; }
+#print-root .preview-pane { display: block; overflow: visible; height: auto; padding: 0; border: 0; background: none; }
+#print-root .markdown-body { max-width: none; margin: 0; padding: 0; color: #000; overflow-wrap: break-word; orphans: 3; widows: 3; }
+#print-root .markdown-body > :first-child { margin-top: 0; }
+#print-root .markdown-body table { display: table; overflow: visible; }
+#print-root .markdown-body th, #print-root .markdown-body td { overflow-wrap: normal; }
+#print-root .markdown-body pre { overflow: visible; }
+#print-root .markdown-body img { max-height: var(--print-page-h, none); object-fit: contain; }
+#print-root .markdown-body table, #print-root .markdown-body pre, #print-root .markdown-body blockquote, #print-root .markdown-body tr, #print-root .markdown-body img { break-inside: avoid; }
+#print-root .markdown-body .print-long { break-inside: auto; }
+#print-root .markdown-body h1, #print-root .markdown-body h2, #print-root .markdown-body h3, #print-root .markdown-body h4, #print-root .markdown-body h5, #print-root .markdown-body h6 { break-after: avoid; break-inside: avoid; }
+#print-root .markdown-body.print-wrap pre, #print-root .markdown-body.print-wrap pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+#print-root .markdown-body.print-wrap th, #print-root .markdown-body.print-wrap td { overflow-wrap: anywhere; }
 @media print {
+  /* The paper is white whatever the app's theme (the page margins take the root's colours). */
+  :root { color-scheme: light; --bg: #fff; --surface: #fff; --surface-2: #f3f3f3; --border: #ccc; --text: #1f2328; --muted: #555; background: #fff !important; }
+  body.has-print { background: #fff !important; }
   body { display: block; overflow: visible; height: auto; background: #fff; color: #000; }
   body.has-print > *:not(#print-root) { display: none !important; }
   body.has-print #print-root { display: block; }
   #print-root .paper { box-shadow: none; padding: 0; max-width: none; min-height: 0; }
   #print-root .docx-wrapper > section.docx { box-shadow: none !important; margin: 0 !important; page-break-after: always; }
-  #print-root .markdown-body { max-width: none; padding: 0; color: #000; }
   #print-root .markdown-body pre, #print-root .markdown-body code, #print-root .markdown-body th { background: #f3f3f3; }
   #print-root .print-text { white-space: pre-wrap; font: 10.5pt/1.45 var(--mono); margin: 0; }
   #print-root .sheet-tabs, #print-root .notice { display: none; }
@@ -510,10 +527,19 @@ section.docx span.dd-tab { display: inline-block; white-space: pre; text-align: 
 .template-list { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow: auto; margin: 6px 0 10px; }
 .template-row { display: flex; gap: 6px; align-items: center; }
 .template-row .template-open { flex: 1; text-align: left; }
-.print-preview { width: min(900px, calc(100vw - 48px)); height: calc(100vh - 80px); display: flex; flex-direction: column; gap: 10px; }
+.print-preview { width: min(1180px, calc(100vw - 48px)); height: calc(100vh - 80px); display: flex; flex-direction: column; gap: 10px; }
 .print-preview-head { display: flex; align-items: baseline; gap: 12px; }
 .print-preview-head h3 { margin: 0; }
-.print-preview-frame { flex: 1; width: 100%; border: 1px solid var(--border); border-radius: 6px; background: #525659; }
+.print-preview-frame { flex: 1; min-width: 0; height: 100%; border: 1px solid var(--border); border-radius: 6px; background: #525659; }
+.print-preview-body { flex: 1; min-height: 0; display: flex; gap: 16px; }
+.print-side { width: 280px; flex: none; display: flex; flex-direction: column; gap: 12px; overflow: auto; padding-right: 2px; }
+.print-field { display: flex; flex-direction: column; gap: 4px; }
+.print-field > span:first-child { font-weight: 600; font-size: 13px; }
+.print-field select, .print-field input { width: 100%; height: 34px; box-sizing: border-box; padding: 4px 8px; font-size: 13px; }
+.print-pages { display: flex; flex-direction: column; gap: 4px; }
+.print-pages input[hidden], .print-note[hidden] { display: none; }
+.print-note { color: var(--muted, inherit); opacity: .85; }
+.print-more { align-self: flex-start; }
 .grid-picker .grid-more { display: block; width: 100%; margin-top: 6px; text-align: left; }
 /* Help > Search the Menus. */
 .cmd-palette { width: min(620px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px; }

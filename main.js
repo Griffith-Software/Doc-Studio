@@ -431,25 +431,68 @@ ipcMain.handle('templates:remove', async (_e, file) => {
 });
 ipcMain.handle('templates:folder', async () => { await fs.promises.mkdir(templateDir(), { recursive: true }); return shell.openPath(templateDir()); });
 
-// Print preview: the pages as they will print (the same as Export as PDF).
-ipcMain.handle('ui:printPreview', (_e) => W(_e).webContents.printToPDF({ printBackground: true, margins: { marginType: 'default' } }));
-ipcMain.handle('ui:exportPdf', async (_e, defaultPath) => {
+// Print preview: the pages as they will print (the same as Export as PDF), on the paper and the way round chosen in
+// the Print box.
+// A document laid out in its own pages (Word) gives opts.page { width, height } in inches: each of its pages is then
+// printed on one sheet of that size, with no margins added (the page already has its own).
+const PAPERS = ['Letter', 'Legal', 'A4', 'A5', 'A3', 'Tabloid'];
+const ownPage = (opts) => (opts && opts.page && opts.page.width > 1 && opts.page.height > 1 && opts.page.width < 100 && opts.page.height < 100 ? opts.page : null);
+const pdfSettings = (opts = {}) => (ownPage(opts)
+  ? { printBackground: true, margins: { marginType: 'none' }, pageSize: { width: ownPage(opts).width, height: ownPage(opts).height }, preferCSSPageSize: true }
+  : { printBackground: true, margins: { marginType: 'default' }, pageSize: PAPERS.includes(opts.paper) ? opts.paper : defaultPaper(), landscape: !!opts.landscape });
+ipcMain.handle('ui:printPreview', (_e, opts = {}) => W(_e).webContents.printToPDF(pdfSettings(opts)));
+ipcMain.handle('ui:exportPdf', async (_e, defaultPath, opts) => {
   const target = await dialog.showSaveDialog(W(_e), { defaultPath, filters: [{ name: 'PDF', extensions: ['pdf'] }] });
   if (target.canceled) return null;
-  const data = await W(_e).webContents.printToPDF({ printBackground: true, margins: { marginType: 'default' } });
+  const data = await W(_e).webContents.printToPDF(pdfSettings(opts || {}));
   await fs.promises.writeFile(target.filePath, data);
   return target.filePath;
 });
 
 // Printing asks Windows for its printers first (off the main thread, with a time limit): a printer driver that
 // hangs would otherwise freeze the whole window inside the print dialog.
-ipcMain.handle('ui:print', async (_e) => {
-  const printers = await Promise.race([W(_e).webContents.getPrintersAsync().catch(() => null), new Promise((r) => setTimeout(() => r('timeout'), 6000))]);
+const printerList = async (wc) => {
+  const printers = await Promise.race([wc.getPrintersAsync().catch(() => null), new Promise((r) => setTimeout(() => r('timeout'), 6000))]);
   if (printers === 'timeout' || printers === null) return { ok: false, reason: 'no-response' };
   if (!printers.length) return { ok: false, reason: 'no-printers' };
+  return { ok: true, printers };
+};
+// The paper size this PC uses (Markdown is scaled to it before the first preview).
+ipcMain.handle('ui:paper', () => defaultPaper());
+// The printers for the Print box: name, the name to show, and which is Windows' default. The paper size this PC
+// uses unless another is chosen.
+ipcMain.handle('ui:printers', async (_e) => {
+  const r = await printerList(W(_e).webContents);
+  if (!r.ok) return r;
+  return { ok: true, paper: defaultPaper(), papers: PAPERS, printers: r.printers.map((p) => ({ name: p.name, label: p.displayName || p.name, isDefault: !!p.isDefault })) };
+});
+// opts (from Doc Studio's Print box): printer, copies, landscape, pages ([{ from, to }], counted from 1), color,
+// sides ('simplex', 'longEdge', 'shortEdge'), paper. Without opts, or with dialog: true, Windows' own print dialog
+// opens instead (More Settings).
+ipcMain.handle('ui:print', async (_e, opts = null) => {
+  const wc = W(_e).webContents;
+  const list = await printerList(wc);
+  if (!list.ok) return list;
   // The paper size is always given: some printer drivers (such as Windows' IPP class driver for network printers)
   // report no page size, and without one the print dialog never opens.
-  return new Promise((resolve) => W(_e).webContents.print({ printBackground: true, pageSize: defaultPaper() }, (ok, reason) => resolve({ ok, reason })));
+  const settings = { printBackground: true, pageSize: defaultPaper() };
+  if (ownPage(opts)) {
+    // Print sizes are in micrometres.
+    settings.pageSize = { width: Math.round(ownPage(opts).width * 25400), height: Math.round(ownPage(opts).height * 25400) };
+    settings.margins = { marginType: 'none' };
+  }
+  if (opts) {
+    if (PAPERS.includes(opts.paper) && !ownPage(opts)) settings.pageSize = opts.paper;
+    if (!ownPage(opts)) settings.landscape = !!opts.landscape;
+    if (opts.printer && list.printers.some((p) => p.name === opts.printer)) settings.deviceName = opts.printer;
+    settings.copies = Math.min(999, Math.max(1, Math.round(Number(opts.copies) || 1)));
+    settings.collate = true;
+    settings.color = opts.color !== false;
+    if (['simplex', 'longEdge', 'shortEdge'].includes(opts.sides)) settings.duplexMode = opts.sides;
+    if (Array.isArray(opts.pages) && opts.pages.length) settings.pageRanges = opts.pages.map((r) => ({ from: Math.max(0, r.from - 1), to: Math.max(0, r.to - 1) }));
+    settings.silent = !opts.dialog;
+  }
+  return new Promise((resolve) => wc.print(settings, (ok, reason) => resolve({ ok, reason })));
 });
 // The fonts installed on this PC (for the font list), asked of Windows once.
 let fontList = null;

@@ -1,6 +1,6 @@
 {
   "name": "docstudio",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "View, edit and convert Markdown, PDF, documents, spreadsheets and presentations.",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,

@@ -162,7 +162,7 @@ app.whenReady().then(async () => {
     // ---------- print preview
     await run(`(doPrint(), true)`);
     await until(`!!document.querySelector('.print-preview iframe')`, 10000);
-    check('Print shows a preview of the pages first, with Print… and Save as PDF…', await run(`(() => { const b = document.querySelector('.print-preview'); return !!b && /Print…/.test(b.textContent) && /Save as PDF…/.test(b.textContent) && /\\d+ page/.test(b.textContent); })()`));
+    check('Print shows the pages in the Print box, with Print and Save as PDF…', await run(`(() => { const b = document.querySelector('.print-preview'); return !!b && [...b.querySelectorAll('.dialog-actions button')].some((x) => x.textContent === 'Print') && /Save as PDF…/.test(b.textContent) && /\\d+ page/.test(b.textContent); })()`));
     await run(`([...document.querySelectorAll('.print-preview button')].find((x) => x.textContent === 'Close').click(), true)`);
 
     // ---------- the saved file
